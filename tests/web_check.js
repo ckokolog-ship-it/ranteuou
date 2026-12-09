@@ -1,0 +1,155 @@
+// web_check.js -- the pages of rv-api in a real browser (Chromium, Playwright), from tests/test_web.py: the jar of
+// test_api.py, its little bank, its users tst_desk (DESK), tst_doc (DOCTOR), tst_adm (ADMIN), its doctor (RES) and
+// service (SVC) working Mondays 9:00-14:00, and a client (CLIENT, phone PHONE) whose name carries XSS.
+const { chromium } = require('playwright');
+
+const { BASE, DAY, RES, RES_NAME, SVC, CLIENT, PHONE, SHOTS } = process.env;
+const PW = JSON.parse(process.env.PWS);
+let failed = 0;
+function ok(cond, what) {
+  console.log((cond ? 'ok   ' : 'FAIL ') + what);
+  if (!cond) failed += 1;
+}
+
+// nothing of "null", "undefined" or "false" left in the page as text
+async function noStray(page, what) {
+  const bad = await page.evaluate(() => {
+    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const out = [];
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      if (['null', 'undefined', 'false', 'NaN'].includes(n.textContent.trim())) out.push(n.parentElement.tagName + ': ' + n.textContent);
+    }
+    return out;
+  });
+  ok(bad.length === 0, what + ': no stray null/undefined' + (bad.length ? ' ' + bad.join(', ') : ''));
+}
+
+async function login(page, user, pw) {
+  await page.goto(BASE + '/web/index.html#/login');
+  await page.waitForSelector('input[name=username]');
+  await page.fill('input[name=username]', user);
+  await page.fill('input[name=password]', pw);
+  await page.click('button[type=submit]');
+}
+
+async function shot(page, name) {
+  if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png`, fullPage: true });
+}
+
+// a little PNG (8x8, red): an X-ray of the tests
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC', 'base64');
+
+let page = null;
+(async () => {
+  const browser = await chromium.launch();
+  const errors = [];
+  async function newPage(phone) {
+    const ctx = await browser.newContext(phone ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }
+      : { viewport: { width: 1280, height: 900 }, deviceScaleFactor: SHOTS ? 2 : 1 });
+    const p = await ctx.newPage();
+    p.on('pageerror', (e) => errors.push(String(e)));
+    p.on('console', (m) => { if (m.type() === 'error' && !/status of 4[0-9][0-9]/.test(m.text())) errors.push(m.text()); });
+    p.on('dialog', (d) => d.accept('Λόγος από τη σελίδα'));
+    return p;
+  }
+
+  // a wrong password: the words of the bank, no session
+  page = await newPage(false);
+  await login(page, 'tst_desk', 'wrong');
+  await page.waitForSelector('main [role=alert]:not(:empty)');
+  ok(!(await page.isVisible('#top')), 'a wrong password: no menu');
+
+  // DESK: the diary of a Monday; a free 10:00 booked for the client found by phone
+  await login(page, 'tst_desk', PW.tst_desk);
+  await page.waitForSelector('#nav a');
+  const menu = await page.$$eval('#nav a', (a) => a.map((x) => x.textContent));
+  ok(menu.includes('Ημερολόγιο') && menu.includes('Πελάτες') && !menu.includes('Ρυθμίσεις'), 'DESK: the menu without the setup');
+  await page.goto(`${BASE}/web/index.html#/diary?day=${DAY}&resource_id=${RES}`);
+  await page.waitForSelector('.diary');
+  ok((await page.textContent('h1')).startsWith('Δευτέρα'), 'the diary: its day');
+  const frees = await page.$$('.diary button.free');
+  ok(frees.length === 20, `the diary: 9:00-14:00 in 15' free (${frees.length})`);
+  await page.click(`button[aria-label="Νέο ραντεβού ${RES_NAME} 10:00"]`);
+  await page.waitForSelector('dialog[open]');
+  await page.fill('dialog input[placeholder^="επώνυμο"]', PHONE);
+  await page.waitForSelector('dialog .picks button');
+  await page.click('dialog .picks button');
+  await page.selectOption('dialog select >> nth=1', SVC);
+  await page.click('dialog button:has-text("Ελεύθερες ώρες")');
+  await page.waitForSelector('dialog .buttons button:has-text("13:30")');
+  ok(true, 'the free times of the day');
+  await page.click('dialog button[type=submit]');
+  await page.waitForSelector('.diary .appt');
+  ok((await page.textContent('.diary .appt')).includes('10:00'), 'booked: in the diary at 10:00');
+  ok(await page.evaluate(() => window.__xss === undefined), 'a name with HTML: shown as text');
+  await noStray(page, 'the diary');
+  await shot(page, 'diary');
+
+  // the appointment: confirmed; the card of its client
+  await page.click('.diary .appt');
+  await page.waitForSelector('dialog[open]');
+  await page.click('dialog button:has-text("Επιβεβαίωση")');
+  await page.waitForSelector('.diary .appt.sC');
+  ok(true, 'confirmed');
+  await page.goto(`${BASE}/web/index.html#/clients?q=${PHONE}`);
+  await page.waitForSelector('main table a');
+  await page.click('main table a');
+  await page.waitForSelector('main h2');
+  ok((await page.textContent('main')).includes('Επιβεβαιώθηκε'), 'the card: its appointment');
+  ok(!(await page.textContent('main')).includes('Αρχεία ('), 'DESK: no files');
+  await noStray(page, 'the card');
+
+  // DOCTOR: an X-ray uploaded to the card, seen in the page
+  const doc = await newPage(false);
+  await login(doc, 'tst_doc', PW.tst_doc);
+  await doc.waitForSelector('#nav a');
+  await doc.goto(`${BASE}/web/index.html#/client/${CLIENT}`);
+  await doc.waitForSelector('input[type=file]');
+  await doc.setInputFiles('input[type=file]', { name: 'ακτινογραφία.png', mimeType: 'image/png', buffer: PNG });
+  ok((await doc.inputValue('main select >> nth=0')) === 'XRAY', 'an image: an X-ray');
+  await doc.click('button:has-text("Ανέβασμα")');
+  await doc.waitForSelector('td:has-text("ακτινογραφία.png")');
+  ok(true, 'uploaded');
+  await doc.click('button:has-text("Άνοιγμα")');
+  await doc.waitForSelector('dialog[open] .viewer img');
+  await doc.waitForFunction(() => document.querySelector('dialog[open] .viewer img').naturalWidth === 8);
+  ok(true, 'seen in the page');
+  await shot(doc, 'file');
+  await noStray(doc, 'the files');
+
+  // ADMIN: the setup and the users; who looked
+  const adm = await newPage(false);
+  await login(adm, 'tst_adm', PW.tst_adm);
+  await adm.waitForSelector('#nav a');
+  await adm.goto(`${BASE}/web/index.html#/setup`);
+  await adm.waitForSelector('main table');
+  ok((await adm.$$('main input[aria-label="Δευτέρα"]')).length >= 1, 'the setup: the hours of each day');
+  ok(await adm.evaluate((n) => [...document.querySelectorAll('main input[aria-label="Δευτέρα"]')].some((i) => i.value === '09:00-14:00'), RES_NAME),
+    'the setup: 09:00-14:00 on Monday');
+  await noStray(adm, 'the setup');
+  await shot(adm, 'setup');
+  await adm.goto(`${BASE}/web/index.html#/users`);
+  await adm.waitForFunction(() => [...document.querySelectorAll('main td input')].some((i) => i.value === 'tst_doc'));
+  ok(true, 'the users');
+  await adm.goto(`${BASE}/web/index.html#/client/${CLIENT}`);
+  await adm.waitForSelector('main details summary');
+  ok((await adm.textContent('main details summary')).startsWith('Ποιος είδε'), 'ADMIN: who looked');
+
+  // a phone: the diary without a page scrolled sideways
+  const ph = await newPage(true);
+  await login(ph, 'tst_desk', PW.tst_desk);
+  await ph.waitForSelector('#nav a');
+  await ph.goto(`${BASE}/web/index.html#/diary?day=${DAY}`);
+  await ph.waitForSelector('.diary');
+  const wide = await ph.evaluate(() => document.documentElement.scrollWidth);
+  ok(wide <= 391, `a phone: no sideways scroll of the page (${wide})`);
+  await shot(ph, 'phone');
+
+  ok(errors.length === 0, 'no errors in the pages' + (errors.length ? ': ' + errors.join(' | ') : ''));
+  await browser.close();
+  process.exit(failed ? 1 : 0);
+})().catch(async (e) => {
+  console.log('FAIL ' + e);
+  if (page) console.log(await page.content().catch(() => ''));
+  process.exit(1);
+});

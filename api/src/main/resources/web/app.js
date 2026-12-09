@@ -1,0 +1,655 @@
+// app.js -- the pages of the appointments: they speak to /api/ (rv-api) with the token of their login
+// (sessionStorage: this tab only). The rules are in the database; a page only shows them and asks.
+
+// a part of a page that is not there (null, undefined, false) is left out, also where children are replaced or
+// added (else the DOM writes the word "null")
+for (const name of ['replaceChildren', 'append', 'prepend']) {
+  const dom = Element.prototype[name];
+  Element.prototype[name] = function (...kids) {
+    return dom.apply(this, kids.filter((k) => k !== null && k !== undefined && k !== false));
+  };
+}
+
+// (style: an object, set through the CSSOM: the CSP allows no style="" attribute)
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k === 'class') e.className = v;
+    else if (k === 'value') e.value = v;
+    else if (k === 'style') for (const [p, s] of Object.entries(v)) { if (s !== null && s !== undefined) e.style.setProperty(p, s); }
+    else e.setAttribute(k, v === true ? '' : v);
+  }
+  e.append(...kids.flat().map((k) => (k === null || k === undefined || k === false || k instanceof Node ? k : String(k))));
+  return e;
+}
+const $ = (q) => document.querySelector(q);
+const main = () => $('#main');
+function show(...kids) { main().replaceChildren(...kids); }
+
+const EUR = new Intl.NumberFormat('el-GR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const money = (v) => (v === null || v === undefined || v === '' ? '' : EUR.format(Number(v)));
+const DAYS = ['', 'Δευτέρα', 'Τρίτη', 'Τετάρτη', 'Πέμπτη', 'Παρασκευή', 'Σάββατο', 'Κυριακή'];
+const STATUS = { B: 'Κλεισμένο', C: 'Επιβεβαιώθηκε', A: 'Ήρθε', D: 'Ολοκληρώθηκε', N: 'Δεν ήρθε', X: 'Ακυρώθηκε' };
+const KIND = { XRAY: 'Ακτινογραφία', US: 'Υπέρηχος', PDF: 'Εξέταση (PDF)', IMG: 'Εικόνα', OTHER: 'Άλλο' };
+const RKIND = { D: 'Ιατρός', R: 'Αίθουσα', M: 'Μηχάνημα' };
+const ROLE = { VIEW: 'Μόνο ημερολόγιο', DESK: 'Γραμματεία', DOCTOR: 'Ιατρός', ADMIN: 'Διαχειριστής' };
+function day(iso) {
+  if (!iso) return '';
+  const [d, t] = String(iso).split('T');
+  const [y, m, dd] = d.split('-');
+  return `${dd}/${m}/${y}` + (t ? ' ' + t.slice(0, 5) : '');
+}
+const hm = (iso) => String(iso).split('T')[1].slice(0, 5);
+const pad = (n) => String(n).padStart(2, '0');
+const isoDay = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const today = () => isoDay(new Date());
+function addDays(iso, n) { const d = new Date(iso + 'T12:00'); d.setDate(d.getDate() + n); return isoDay(d); }
+const dowOf = (iso) => ((new Date(iso + 'T12:00').getDay() + 6) % 7) + 1;            // 1 Monday .. 7 Sunday
+const minOf = (iso) => { const [h, m] = hm(iso).split(':'); return Number(h) * 60 + Number(m); };
+const clock = (min) => `${pad(Math.floor(min / 60))}:${pad(min % 60)}`;
+const toMin = (s) => { const m = /^(\d{1,2}):(\d{2})$/.exec(String(s).trim()); return m ? Number(m[1]) * 60 + Number(m[2]) : null; };
+function size(b) {
+  const n = Number(b);
+  if (n >= 1073741824) return (n / 1073741824).toFixed(1) + ' GB';
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  return Math.max(1, Math.round(n / 1024)) + ' KB';
+}
+const fullName = (r) => `${r.last_name} ${r.first_name}`;
+
+// -- the session and the service -----------------------------------------------------------------------------
+
+let session = null;
+try { session = JSON.parse(sessionStorage.getItem('rv.session') || 'null'); } catch (e) { session = null; }
+const ROLES = ['VIEW', 'DESK', 'DOCTOR', 'ADMIN'];
+const may = (role) => !!session && ROLES.indexOf(session.role) >= ROLES.indexOf(role);
+
+async function api(path, body, raw) {
+  const opts = { headers: {} };
+  if (session) opts.headers.Authorization = 'Bearer ' + session.token;
+  if (raw !== undefined) {
+    opts.method = 'POST';
+    opts.headers['Content-Type'] = 'application/octet-stream';
+    opts.body = raw;
+  } else if (body !== undefined) {
+    opts.method = 'POST';
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch('/api/' + path, opts);
+  let data = null;
+  try { data = await r.json(); } catch (e) { data = null; }
+  if (r.status === 401 && path !== 'auth/login') {
+    logout(false);
+    throw new Error((data && data.message) || 'Χρειάζεται σύνδεση');
+  }
+  if (!r.ok) {
+    const e = new Error((data && data.message) || 'Σφάλμα ' + r.status);
+    e.code = data && data.error;
+    e.status = r.status;
+    throw e;
+  }
+  return data;
+}
+
+let toastTimer = null;
+function toast(text, bad) {
+  const t = $('#toast');
+  t.textContent = text;
+  t.className = 'on' + (bad ? ' bad' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.className = ''; }, bad ? 6000 : 2500);
+}
+const fail = (e) => toast(e.message, true);
+
+function logout(ask) {
+  if (ask && session) api('auth/logout', {}).catch(() => {});
+  session = null;
+  lists = null;
+  try { sessionStorage.removeItem('rv.session'); } catch (e) { /* (private window) */ }
+  route();
+}
+
+// -- the frame: the menu by role -----------------------------------------------------------------------------
+
+const MENU = [
+  ['#/diary', 'Ημερολόγιο', 'VIEW'],
+  ['#/clients', 'Πελάτες', 'DESK'],
+  ['#/setup', 'Ρυθμίσεις', 'ADMIN'],
+  ['#/users', 'Χρήστες', 'ADMIN'],
+];
+
+function frame(hash) {
+  $('#top').hidden = !session;
+  if (!session) return;
+  $('#who').textContent = `${session.username} (${ROLE[session.role] || session.role})`;
+  $('#nav').replaceChildren(...MENU.filter((m) => may(m[2]))
+    .map(([h, t]) => el('a', { href: h, class: hash.startsWith(h) || (h === '#/clients' && hash.startsWith('#/client/')) ? 'on' : null }, t)));
+}
+
+function table(cols, rows) {
+  return el('div', { class: 'table-wrap' }, el('table', {},
+    el('thead', {}, el('tr', {}, cols.map(([t, c]) => el('th', { class: c || null }, t)))),
+    el('tbody', {}, rows.length ? rows : el('tr', {}, el('td', { colspan: cols.length, class: 'muted' }, 'Τίποτα')))));
+}
+const tag = (s) => el('span', { class: 'tag s' + s }, STATUS[s] || s);
+
+let lists = null;            // the resources, services, hours, settings: once per login (again after a change)
+async function getLists(again) {
+  if (!lists || again) lists = await api('lists');
+  return lists;
+}
+function options(rows, value, label, blank) {
+  return [blank !== undefined ? el('option', { value: '' }, blank) : null,
+    ...rows.map((r) => el('option', { value: String(r[value]) }, label(r)))];
+}
+const active = (rows) => rows.filter((r) => r.active === 'Y');
+
+// a dialog over the page: its content, closed by Esc, a click outside, or its "Κλείσιμο"
+function dialog(title, body, wide) {
+  const d = el('dialog', { class: wide ? 'wide' : null }, el('h2', {}, title), body,
+    el('div', { class: 'buttons' }, el('button', { type: 'button', onclick: () => d.close() }, 'Κλείσιμο')));
+  d.addEventListener('close', () => d.remove());
+  d.addEventListener('click', (ev) => { if (ev.target === d) d.close(); });
+  document.body.append(d);
+  d.showModal();
+  return d;
+}
+
+// -- the login -----------------------------------------------------------------------------------------------
+
+function loginPage() {
+  const name = el('input', { name: 'username', autocomplete: 'username', required: true, autofocus: true });
+  const pw = el('input', { name: 'password', type: 'password', autocomplete: 'current-password', required: true });
+  const msg = el('p', { class: 'neg', role: 'alert' });
+  show(el('section', { class: 'panel login' }, el('h1', {}, 'Ραντεβού'),
+    el('p', { class: 'muted' }, 'Με τον χρήστη και τον κωδικό του bank.'),
+    el('form', {
+      onsubmit: async (ev) => {
+        ev.preventDefault();
+        msg.textContent = '';
+        try {
+          session = await api('auth/login', { username: name.value, password: pw.value });
+          try { sessionStorage.setItem('rv.session', JSON.stringify(session)); } catch (e) { /* (private window) */ }
+          lists = null;
+          if (!location.hash || location.hash === '#/login') location.hash = '#/diary';
+          else route();
+        } catch (e) { msg.textContent = e.message; pw.value = ''; pw.focus(); }
+      },
+    }, el('label', {}, 'Χρήστης', name), el('label', {}, 'Κωδικός', pw), msg,
+    el('button', { class: 'primary', type: 'submit' }, 'Σύνδεση'))));
+}
+
+// -- the diary: a day, a column per doctor or room; a free slot booked, an appointment opened ----------------
+
+async function diaryPage(params, live) {
+  const L = await getLists(params.has('again'));
+  const d = params.get('day') || today();
+  const only = params.get('resource_id') || '';
+  const forClient = params.get('client') || '';
+  const res = active(L.resources).filter((r) => !only || String(r.id) === only);
+  const ag = await api(`agenda?from=${d}&to=${d}` + (only ? '&resource_id=' + only : ''));
+  if (!live()) return;
+  const go = (nd, ro) => {
+    const s = new URLSearchParams({ day: nd, resource_id: ro === undefined ? only : ro });
+    if (forClient) s.set('client', forClient);
+    location.hash = '#/diary?' + s;
+  };
+  const dayIn = el('input', { type: 'date', value: d, onchange: () => go(dayIn.value) });
+  const resIn = el('select', { onchange: () => go(d, resIn.value) }, options(active(L.resources), 'id', (r) => r.name, 'Όλοι'));
+  resIn.value = only;
+  const dow = dowOf(d);
+  const slot = L.slot_min || 15;
+  const hours = L.hours.filter((h) => h.dow === dow);
+  const off = (rid) => ag.off.find((o) => o.resource_id === null || o.resource_id === undefined || o.resource_id === rid);
+  // the rows: from the earliest opening to the latest closing (and any appointment outside them)
+  let lo = Math.min(...hours.map((h) => h.min_from), ...ag.rows.map((a) => minOf(a.starts_at)));
+  let hi = Math.max(...hours.map((h) => h.min_to), ...ag.rows.map((a) => minOf(a.ends_at)));
+  if (!isFinite(lo)) { lo = 8 * 60; hi = 20 * 60; }
+  lo = Math.floor(lo / 60) * 60;
+  hi = Math.ceil(hi / slot) * slot;
+  const n = (hi - lo) / slot;
+  const grid = el('div', { class: 'diary', style: { 'grid-template-columns': `3.5em repeat(${res.length}, minmax(150px, 1fr))` } });
+  grid.append(el('div', { class: 'head', style: { 'grid-column': '1', 'grid-row': '1' } }, ''));
+  for (let i = 0; i < n; i++) {
+    const t = lo + i * slot;
+    grid.append(el('div', { class: 'time', style: { 'grid-column': '1', 'grid-row': String(i + 2) } }, t % 60 === 0 || slot >= 30 ? clock(t) : ''));
+  }
+  const isPast = (t) => new Date(`${d}T${clock(t)}`) < new Date();
+  res.forEach((r, k) => {
+    const col = String(k + 2);
+    const o = off(r.id);
+    grid.append(el('div', { class: 'head', title: r.name, style: { 'grid-column': col, 'grid-row': '1' } },
+      el('span', { class: 'dot', style: { '--c': r.color } }), r.name, o ? el('div', { class: 'neg' }, 'Κλειστό' + (o.reason ? ': ' + o.reason : '')) : null));
+    const mine = hours.filter((h) => h.resource_id === r.id);
+    for (let i = 0; i < n; i++) {
+      const t = lo + i * slot;
+      const open = !o && mine.some((h) => t >= h.min_from && t < h.min_to);
+      const pos = { 'grid-column': col, 'grid-row': String(i + 2) };
+      if (open && may('DESK') && !isPast(t)) {
+        grid.append(el('button', { class: 'free', type: 'button', style: pos, title: `${r.name} ${clock(t)}`, 'aria-label': `Νέο ραντεβού ${r.name} ${clock(t)}`,
+          onclick: () => bookDialog(L, { resource_id: r.id, starts_at: `${d}T${clock(t)}`, client_id: forClient }) }));
+      } else {
+        grid.append(el('div', { class: open ? 'free' : 'closed', style: pos }));
+      }
+    }
+    for (const a of ag.rows.filter((x) => x.resource_id === r.id && x.status !== 'X')) {
+      const from = Math.max(0, Math.round((minOf(a.starts_at) - lo) / slot));
+      const span = Math.max(1, Math.round((minOf(a.ends_at) - minOf(a.starts_at)) / slot));
+      grid.append(el('button', { type: 'button', class: 'appt s' + a.status,
+        style: { 'grid-column': col, 'grid-row': `${from + 2} / span ${span}`, '--c': a.service_color || r.color },
+        onclick: () => apptDialog(L, a) },
+      el('b', {}, `${hm(a.starts_at)} ${a.last_name} ${a.first_name}`), el('br'),
+      a.service_name, a.status !== 'B' ? ' · ' + STATUS[a.status] : '', a.files ? ` · ${a.files} αρχ.` : ''));
+    }
+  });
+  const cancelled = ag.rows.filter((a) => a.status === 'X');
+  show(el('h1', {}, `${DAYS[dow]} ${day(d)}`),
+    el('div', { class: 'panel daybar' },
+      el('button', { type: 'button', onclick: () => go(addDays(d, -1)), 'aria-label': 'Προηγούμενη ημέρα' }, '‹'),
+      el('button', { type: 'button', onclick: () => go(today()) }, 'Σήμερα'),
+      el('button', { type: 'button', onclick: () => go(addDays(d, 1)), 'aria-label': 'Επόμενη ημέρα' }, '›'),
+      el('label', {}, 'Ημέρα', dayIn), el('label', {}, 'Ιατρός / αίθουσα', resIn),
+      forClient ? el('span', { class: 'tag sC' }, 'Νέο ραντεβού για τον πελάτη: πάτα σε μια ελεύθερη ώρα') : null),
+    res.length ? grid : el('p', { class: 'muted' }, 'Δεν υπάρχουν ιατροί ή αίθουσες: τους βάζει ένας διαχειριστής στις Ρυθμίσεις.'),
+    cancelled.length ? el('h2', {}, 'Ακυρωμένα') : null,
+    cancelled.length ? table([['Ώρα'], ['Πελάτης'], ['Ιατρός / αίθουσα'], ['Λόγος']], cancelled.map((a) =>
+      el('tr', { class: 'x' }, el('td', {}, hm(a.starts_at)), el('td', {}, fullName(a)), el('td', {}, a.resource_name), el('td', {}, a.cancel_reason || '')))) : null);
+}
+
+// a new appointment: the client (found, or a new one), the service, the time; or the free times of a day
+function bookDialog(L, at) {
+  let client = null;
+  const q = el('input', { placeholder: 'επώνυμο, τηλέφωνο ή ΑΜΚΑ', autocomplete: 'off' });
+  const picks = el('div', { class: 'picks', role: 'listbox', 'aria-label': 'Πελάτες' });
+  const picked = el('p', { class: 'muted' }, 'Διάλεξε πελάτη.');
+  const setClient = (c) => { client = c; picked.replaceChildren(el('b', {}, fullName(c)), c.phone ? ' · ' + c.phone : ''); picks.replaceChildren(); };
+  let timer = null;
+  q.addEventListener('input', () => {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      if (q.value.trim().length < 2) { picks.replaceChildren(); return; }
+      try {
+        const rows = await api('clients?q=' + encodeURIComponent(q.value.trim()));
+        picks.replaceChildren(...active(rows).slice(0, 20).map((c) => el('button', { type: 'button', role: 'option', onclick: () => setClient(c) },
+          `${fullName(c)}`, c.phone ? ` · ${c.phone}` : '', c.amka ? ` · ΑΜΚΑ ${c.amka}` : '')));
+        if (!rows.length) picks.replaceChildren(el('p', { class: 'muted' }, 'Κανείς: γράψε τον νέο πελάτη παρακάτω.'));
+      } catch (e) { fail(e); }
+    }, 250);
+  });
+  const nl = el('input', { placeholder: 'Επώνυμο' });
+  const nf = el('input', { placeholder: 'Όνομα' });
+  const np = el('input', { placeholder: 'Τηλέφωνο', type: 'tel' });
+  const res = el('select', { required: true }, options(active(L.resources), 'id', (r) => r.name));
+  res.value = String(at.resource_id);
+  const svc = el('select', { required: true }, options(active(L.services), 'id', (s) => `${s.name} (${s.minutes}')`));
+  const when = el('input', { type: 'datetime-local', required: true, value: at.starts_at, step: 60 * (L.slot_min || 15) });
+  const note = el('input', { placeholder: 'σημείωση' });
+  const force = el('input', { type: 'checkbox' });
+  const msg = el('p', { class: 'neg', role: 'alert' });
+  const free = el('div', { class: 'buttons' });
+  const showFree = async () => {
+    try {
+      const rows = await api(`slots?resource_id=${res.value}&service_id=${svc.value}&day=${when.value.slice(0, 10)}`);
+      free.replaceChildren(...(rows.length ? rows.map((s) => el('button', { type: 'button', onclick: () => { when.value = s.starts_at.slice(0, 16); } }, hm(s.starts_at)))
+        : [el('span', { class: 'muted' }, 'Καμία ελεύθερη ώρα εκείνη την ημέρα')]));
+    } catch (e) { fail(e); }
+  };
+  const d = dialog('Νέο ραντεβού', el('form', {
+    onsubmit: async (ev) => {
+      ev.preventDefault();
+      msg.textContent = '';
+      try {
+        let cid = client && client.id;
+        if (!cid) {
+          if (!nl.value.trim() || !nf.value.trim()) throw new Error('Διάλεξε πελάτη ή γράψε επώνυμο και όνομα νέου');
+          cid = (await api('clients', { last_name: nl.value, first_name: nf.value, phone: np.value })).id;
+        }
+        await api('appts', { client_id: cid, resource_id: res.value, service_id: svc.value, starts_at: when.value, note: note.value, force: force.checked });
+        d.close();
+        toast('Το ραντεβού κλείστηκε');
+        route();
+      } catch (e) { msg.textContent = e.message; }
+    },
+  }, el('label', {}, 'Πελάτης', q), picks, picked,
+  el('details', {}, el('summary', {}, 'Νέος πελάτης'), el('div', { class: 'grid2' }, nl, nf, np)),
+  el('div', { class: 'grid2' }, el('label', {}, 'Ιατρός / αίθουσα', res), el('label', {}, 'Υπηρεσία', svc)),
+  el('label', {}, 'Ημέρα και ώρα', when),
+  el('div', {}, el('button', { type: 'button', onclick: showFree }, 'Ελεύθερες ώρες της ημέρας'), free),
+  el('label', {}, 'Σημείωση', note),
+  el('label', { class: 'row' }, el('span', {}, force, ' Και εκτός ωραρίου ή πάνω σε άλλο ραντεβού')), msg,
+  el('div', { class: 'buttons' }, el('button', { class: 'primary', type: 'submit' }, 'Κλείσιμο ραντεβού'))));
+  if (at.client_id) api('clients/' + at.client_id).then(setClient).catch(fail);
+  else q.focus();
+}
+
+// an appointment: its client, its status changed, moved, its note
+const NEXT = { B: ['C', 'A', 'N', 'X'], C: ['A', 'N', 'X'], A: ['D', 'B'], N: ['B'], D: [], X: [] };
+const NEXT_WORD = { C: 'Επιβεβαίωση', A: 'Ήρθε', D: 'Ολοκληρώθηκε', N: 'Δεν ήρθε', X: 'Ακύρωση', B: 'Πίσω σε κλεισμένο' };
+function apptDialog(L, a) {
+  const msg = el('p', { class: 'neg', role: 'alert' });
+  const done = (text) => { d.close(); toast(text); route(); };
+  const act = (fn) => async () => { msg.textContent = ''; try { await fn(); } catch (e) { msg.textContent = e.message; } };
+  const desk = may('DESK');
+  const when = el('input', { type: 'datetime-local', value: a.starts_at.slice(0, 16), step: 60 * (L.slot_min || 15) });
+  const res = el('select', {}, options(active(L.resources), 'id', (r) => r.name));
+  res.value = String(a.resource_id);
+  const force = el('input', { type: 'checkbox' });
+  const note = el('textarea', { rows: 2 }, a.note || '');
+  const d = dialog(`${hm(a.starts_at)}–${hm(a.ends_at)} ${a.last_name} ${a.first_name}`, el('div', { class: 'stack' },
+    el('p', {}, tag(a.status), ' ', a.service_name, ' · ', a.resource_name, ' · ', day(a.starts_at),
+      a.phone ? el('span', {}, ' · ', el('a', { href: 'tel:' + a.phone }, a.phone)) : null),
+    desk ? el('p', {}, el('a', { href: '#/client/' + a.client_id, onclick: () => d.close() }, 'Η καρτέλα του πελάτη'),
+      a.files ? ` (${a.files} αρχεία στο ραντεβού)` : '') : null,
+    desk && NEXT[a.status].length ? el('div', { class: 'buttons' }, NEXT[a.status].map((s) => el('button', {
+      type: 'button', class: s === 'X' || s === 'N' ? 'danger' : (s === 'A' || s === 'D' ? 'primary' : null),
+      onclick: act(async () => {
+        let reason = null;
+        if (s === 'X') {
+          reason = prompt('Ο λόγος της ακύρωσης:');
+          if (reason === null) return;
+        }
+        await api(`appts/${a.id}/status`, { status: s, reason });
+        done(NEXT_WORD[s] + ': ' + a.last_name);
+      }) }, NEXT_WORD[s]))) : null,
+    desk && 'BC'.includes(a.status) ? el('details', {}, el('summary', {}, 'Μετακίνηση'), el('div', { class: 'stack' },
+      el('div', { class: 'grid2' }, el('label', {}, 'Νέα ώρα', when), el('label', {}, 'Ιατρός / αίθουσα', res)),
+      el('label', { class: 'row' }, el('span', {}, force, ' Και εκτός ωραρίου ή πάνω σε άλλο ραντεβού')),
+      el('div', { class: 'buttons' }, el('button', { type: 'button', class: 'primary', onclick: act(async () => {
+        await api(`appts/${a.id}/move`, { starts_at: when.value, resource_id: res.value, force: force.checked });
+        done('Μετακινήθηκε');
+      }) }, 'Μετακίνηση')))) : null,
+    desk ? el('label', {}, 'Σημείωση', note) : (a.note ? el('p', {}, a.note) : null),
+    desk ? el('div', { class: 'buttons' }, el('button', { type: 'button', onclick: act(async () => {
+      await api(`appts/${a.id}/note`, { note: note.value });
+      done('Η σημείωση γράφτηκε');
+    }) }, 'Αποθήκευση σημείωσης')) : null,
+    el('p', { class: 'muted' }, `Το έκλεισε ${a.created_by || ''}` + (a.changed_by ? `, άλλαξε ${a.changed_by}` : '')), msg));
+}
+
+// -- the clients: found, a new one ---------------------------------------------------------------------------
+
+async function clientsPage(params, live) {
+  const qv = params.get('q') || '';
+  const rows = await api('clients?q=' + encodeURIComponent(qv));
+  if (!live()) return;
+  const q = el('input', { name: 'q', value: qv, class: 'w20', placeholder: 'επώνυμο, τηλέφωνο ή ΑΜΚΑ' });
+  show(el('h1', {}, 'Πελάτες'),
+    el('form', { class: 'panel row', onsubmit: (ev) => { ev.preventDefault(); location.hash = '#/clients?q=' + encodeURIComponent(q.value); } },
+      el('label', {}, 'Αναζήτηση', q), el('button', { type: 'submit' }, 'Εμφάνιση'),
+      el('button', { type: 'button', class: 'primary', onclick: () => clientDialog(null) }, 'Νέος πελάτης')),
+    table([['Ονοματεπώνυμο'], ['Τηλέφωνο'], ['ΑΜΚΑ', 'hide-phone'], ['Τελευταία επίσκεψη', 'hide-phone'], ['Επόμενο ραντεβού'], ['Αρχεία', 'num']],
+      rows.map((c) => el('tr', { class: c.active === 'Y' ? null : 'x' },
+        el('td', {}, el('a', { href: '#/client/' + c.id }, fullName(c))), el('td', {}, c.phone || ''),
+        el('td', { class: 'hide-phone' }, c.amka || ''), el('td', { class: 'hide-phone' }, day(c.last_visit)),
+        el('td', {}, day(c.next_appt)), el('td', { class: 'num' }, c.files || '')))),
+    rows.length === 100 ? el('p', { class: 'muted' }, 'Τα πρώτα 100: γράψε περισσότερα για να βρεις τον πελάτη.') : null);
+}
+
+// a client: new, or corrected
+function clientDialog(c) {
+  const f = (name, label, type) => el('label', {}, label, el('input', { name, type: type || 'text', value: c ? c[name] || '' : '' }));
+  const msg = el('p', { class: 'neg', role: 'alert' });
+  const form = el('form', {
+    onsubmit: async (ev) => {
+      ev.preventDefault();
+      msg.textContent = '';
+      const body = Object.fromEntries(new FormData(form));
+      try {
+        const out = await api(c ? 'clients/' + c.id : 'clients', body);
+        d.close();
+        toast(c ? 'Αποθηκεύτηκε' : 'Ο πελάτης γράφτηκε');
+        if (c) route(); else location.hash = '#/client/' + out.id;
+      } catch (e) { msg.textContent = e.message; }
+    },
+  }, el('div', { class: 'grid2' }, f('last_name', 'Επώνυμο'), f('first_name', 'Όνομα'), f('phone', 'Τηλέφωνο', 'tel'),
+    f('email', 'Email', 'email'), f('birth_date', 'Ημερομηνία γέννησης', 'date'), f('amka', 'ΑΜΚΑ')),
+  el('label', {}, 'Σημείωση', el('textarea', { name: 'note', rows: 2 }, c ? c.note || '' : '')), msg,
+  el('div', { class: 'buttons' }, el('button', { class: 'primary', type: 'submit' }, 'Αποθήκευση')));
+  const d = dialog(c ? fullName(c) : 'Νέος πελάτης', form);
+}
+
+// the card: the client, its appointments, its files (a doctor), who looked at it (an admin)
+async function clientPage(params, live, id) {
+  const c = await api('clients/' + id);
+  if (!live()) return;
+  const L = await getLists();
+  show(el('h1', {}, fullName(c), c.active === 'Y' ? null : el('span', { class: 'tag sX' }, ' ανενεργός')),
+    el('div', { class: 'panel' }, el('div', { class: 'grid2' },
+      el('div', {}, el('div', { class: 'muted' }, 'Τηλέφωνο'), c.phone ? el('a', { href: 'tel:' + c.phone }, c.phone) : '—'),
+      el('div', {}, el('div', { class: 'muted' }, 'Email'), c.email || '—'),
+      el('div', {}, el('div', { class: 'muted' }, 'Γέννηση'), day(c.birth_date) || '—'),
+      el('div', {}, el('div', { class: 'muted' }, 'ΑΜΚΑ'), c.amka || '—')),
+    c.note ? el('p', {}, c.note) : null,
+    el('div', { class: 'buttons' },
+      el('button', { type: 'button', class: 'primary', onclick: () => { location.hash = '#/diary?client=' + c.id; } }, 'Νέο ραντεβού'),
+      el('button', { type: 'button', onclick: () => clientDialog(c) }, 'Διόρθωση'),
+      el('button', { type: 'button', class: c.active === 'Y' ? 'danger' : null, onclick: async () => {
+        try { await api(`clients/${c.id}/active`, { active: c.active === 'Y' ? 'N' : 'Y' }); route(); } catch (e) { fail(e); }
+      } }, c.active === 'Y' ? 'Απενεργοποίηση' : 'Ενεργοποίηση'))),
+    el('h2', {}, 'Ραντεβού'),
+    table([['Ημέρα'], ['Υπηρεσία'], ['Ιατρός / αίθουσα', 'hide-phone'], ['Κατάσταση'], ['Σημείωση', 'hide-phone']],
+      c.appts.map((a) => el('tr', { class: a.status === 'X' ? 'x' : null },
+        el('td', {}, el('a', { href: `#/diary?day=${a.starts_at.slice(0, 10)}` }, day(a.starts_at))), el('td', {}, a.service_name),
+        el('td', { class: 'hide-phone' }, a.resource_name), el('td', {}, tag(a.status)),
+        el('td', { class: 'hide-phone' }, a.status === 'X' ? a.cancel_reason || '' : a.note || '')))),
+    c.files ? filesPart(c, L) : null,
+    c.access ? el('details', {}, el('summary', {}, `Ποιος είδε την καρτέλα (${c.access.length})`),
+      table([['Πότε'], ['Χρήστης'], ['Τι']], c.access.map((x) => el('tr', {},
+        el('td', {}, day(x.at)), el('td', {}, x.username),
+        el('td', {}, { VIEW: 'Καρτέλα', GET: 'Άνοιξε το αρχείο ', ADD: 'Ανέβασε το αρχείο ', HIDE: 'Έκρυψε το αρχείο ' }[x.action] + (x.what === 'FILE' ? x.ref_id : '')))))) : null);
+}
+
+// -- the files of a client: uploaded in pieces, seen with a ticket, hidden ------------------------------------
+
+const kindOf = (mime) => (mime === 'application/pdf' ? 'PDF' : mime.startsWith('video/') ? 'US' : mime.startsWith('image/') ? 'XRAY' : 'OTHER');
+
+function filesPart(c, L) {
+  const file = el('input', { type: 'file', required: true, accept: 'image/*,video/*,application/pdf,.dcm' });
+  const kind = el('select', {}, Object.entries(KIND).map(([k, t]) => el('option', { value: k }, t)));
+  file.addEventListener('change', () => { if (file.files[0]) kind.value = kindOf(file.files[0].type || ''); });
+  const appt = el('select', {}, el('option', { value: '' }, '—'),
+    c.appts.filter((a) => a.status !== 'X').map((a) => el('option', { value: String(a.id) }, `${day(a.starts_at)} ${a.service_name}`)));
+  const taken = el('input', { type: 'date', value: today() });
+  const note = el('input', { placeholder: 'σημείωση' });
+  const bar = el('progress', { max: 100, value: 0, hidden: true });
+  const msg = el('p', { class: 'muted', role: 'status' });
+  const go = el('button', { class: 'primary', type: 'submit' }, 'Ανέβασμα');
+  const form = el('form', {
+    class: 'panel stack',
+    onsubmit: async (ev) => {
+      ev.preventDefault();
+      const f = file.files[0];
+      if (!f) return;
+      go.disabled = true;
+      bar.hidden = false;
+      try {
+        const mime = f.type || (f.name.toLowerCase().endsWith('.dcm') ? 'application/dicom' : 'application/octet-stream');
+        const nf = await api(`clients/${c.id}/files`, { kind: kind.value, file_name: f.name, mime, bytes: f.size,
+          appt_id: appt.value, taken_on: taken.value, note: note.value });
+        const chunk = nf.chunk || L.chunk || 4194304;
+        for (let off = 0; off < f.size; off += chunk) {
+          const piece = f.slice(off, Math.min(f.size, off + chunk));
+          try {
+            await api(`files/${nf.id}/chunk?offset=${off}`, undefined, piece);
+          } catch (e) {
+            if (e.status === 400 || e.status === 403 || e.status === 404) throw e;
+            await new Promise((r) => setTimeout(r, 1500));        // (the network: once more, the same piece)
+            await api(`files/${nf.id}/chunk?offset=${off}`, undefined, piece);
+          }
+          bar.value = Math.round(((off + piece.size) / f.size) * 100);
+          msg.textContent = `${size(off + piece.size)} από ${size(f.size)}`;
+        }
+        msg.textContent = 'Έλεγχος…';
+        await api(`files/${nf.id}/done`, {});
+        toast('Το αρχείο ανέβηκε');
+        route();
+      } catch (e) {
+        msg.textContent = e.message;
+        msg.className = 'neg';
+        go.disabled = false;
+      }
+    },
+  }, el('div', { class: 'grid2' }, el('label', {}, 'Αρχείο', file), el('label', {}, 'Είδος', kind),
+    el('label', {}, 'Ραντεβού', appt), el('label', {}, 'Ημέρα εξέτασης', taken)),
+  el('label', {}, 'Σημείωση', note), bar, msg, el('div', { class: 'buttons' }, go));
+  return el('section', {}, el('h2', {}, 'Αρχεία (ακτινογραφίες, υπέρηχοι, εξετάσεις)'),
+    form,
+    table([['Ημέρα'], ['Είδος'], ['Αρχείο'], ['Μέγεθος', 'num'], ['Σημείωση', 'hide-phone'], ['']],
+      c.files.map((x) => el('tr', { class: x.status === 'H' ? 'x' : null },
+        el('td', {}, day(x.taken_on || x.created_at)), el('td', {}, KIND[x.kind] || x.kind),
+        el('td', {}, x.file_name), el('td', { class: 'num' }, size(x.bytes)),
+        el('td', { class: 'hide-phone' }, x.status === 'H' ? 'Κρυμμένο: ' + (x.hide_reason || '') : x.note || ''),
+        el('td', {}, el('div', { class: 'buttons' },
+          el('button', { type: 'button', onclick: () => viewFile(x) }, 'Άνοιγμα'),
+          x.status === 'R' ? el('button', { type: 'button', class: 'danger', onclick: async () => {
+            const reason = prompt('Γιατί κρύβεται το αρχείο; (μένει στη βάση, φαίνεται ποιος το έκρυψε)');
+            if (reason === null) return;
+            try { await api(`files/${x.id}/hide`, { reason }); route(); } catch (e) { fail(e); }
+          } }, 'Απόκρυψη') : null))))));
+}
+
+async function viewFile(x) {
+  try {
+    const t = await api(`files/${x.id}/ticket`, {});
+    const m = x.mime || '';
+    let view;
+    if (/^image\/(png|jpeg|gif|webp|bmp)$/.test(m)) view = el('img', { src: t.url, alt: x.file_name });
+    else if (/^video\//.test(m)) view = el('video', { src: t.url, controls: true, preload: 'metadata' });
+    else if (m === 'application/pdf') view = el('iframe', { src: t.url, title: x.file_name });
+    else view = el('p', {}, el('a', { href: t.url, download: x.file_name }, 'Λήψη του αρχείου'), ' (δεν ανοίγει στη σελίδα)');
+    dialog(`${KIND[x.kind] || x.kind}: ${x.file_name}`, el('div', { class: 'stack' },
+      el('div', { class: 'viewer' }, view),
+      el('p', { class: 'muted' }, size(x.bytes), x.note ? ' · ' + x.note : '', ' · ',
+        el('a', { href: t.url, download: x.file_name }, 'Λήψη'))), true);
+  } catch (e) { fail(e); }
+}
+
+// -- the setup (an admin): doctors and rooms with their hours, services, days off, settings ------------------
+
+const hoursText = (rows) => rows.map((h) => `${clock(h.min_from)}-${clock(h.min_to)}`).join(' ');
+function parseHours(s) {
+  const out = [];
+  for (const part of s.split(/[\s,]+/).filter(Boolean)) {
+    const m = /^(\d{1,2}:\d{2})-(\d{1,2}:\d{2})$/.exec(part);
+    if (!m) throw new Error(`«${part}»: γράψε ώρες σαν 09:00-14:00 17:00-20:00`);
+    out.push([toMin(m[1]), toMin(m[2])]);
+  }
+  return out;
+}
+
+async function setupPage(params, live) {
+  const S = await api('setup');
+  if (!live()) return;
+  const save = (path, body, text) => async () => {
+    try { await api(path, body()); toast(text || 'Αποθηκεύτηκε'); lists = null; route(); } catch (e) { fail(e); }
+  };
+  const resRow = (r) => {
+    const name = el('input', { value: r.name || '', 'aria-label': 'Όνομα' });
+    const kind = el('select', { 'aria-label': 'Είδος' }, Object.entries(RKIND).map(([k, t]) => el('option', { value: k }, t)));
+    kind.value = r.kind || 'D';
+    const user = el('input', { value: r.username || '', class: 'w9', 'aria-label': 'Χρήστης' });
+    const color = el('input', { type: 'color', value: r.color || '#1f6feb', 'aria-label': 'Χρώμα' });
+    const act = el('input', { type: 'checkbox', checked: r.active !== 'N', 'aria-label': 'Ενεργός' });
+    const hrs = [1, 2, 3, 4, 5, 6, 7].map((dw) => el('input', { 'aria-label': DAYS[dw], placeholder: '—',
+      value: hoursText(S.hours.filter((h) => h.resource_id === r.id && h.dow === dw)) }));
+    return el('tr', {}, el('td', {}, name), el('td', {}, kind), el('td', {}, user), el('td', {}, color), el('td', {}, act),
+      r.id ? hrs.map((h) => el('td', { class: 'hours' }, h)) : el('td', { colspan: 7, class: 'muted' }, 'οι ώρες μετά την αποθήκευση'),
+      el('td', {}, el('button', { type: 'button', class: 'primary', onclick: async () => {
+        try {
+          const out = await api('resources', { id: r.id, name: name.value, kind: kind.value, username: user.value, color: color.value, active: act.checked ? 'Y' : 'N' });
+          if (r.id) {
+            const list = [];
+            hrs.forEach((h, k) => parseHours(h.value).forEach(([a, b]) => list.push({ dow: k + 1, from: a, to: b })));
+            await api(`resources/${out.id}/hours`, list);
+          }
+          toast('Αποθηκεύτηκε'); lists = null; route();
+        } catch (e) { fail(e); }
+      } }, 'Αποθήκευση')));
+  };
+  const svcRow = (s) => {
+    const name = el('input', { value: s.name || '', 'aria-label': 'Όνομα' });
+    const mins = el('input', { type: 'number', min: 5, max: 600, step: 5, value: s.minutes || 30, class: 'w6', 'aria-label': 'Λεπτά' });
+    const price = el('input', { type: 'number', min: 0, step: '0.01', value: s.price ?? '', class: 'w6', 'aria-label': 'Τιμή' });
+    const color = el('input', { type: 'color', value: s.color || '#2e7d32', 'aria-label': 'Χρώμα' });
+    const act = el('input', { type: 'checkbox', checked: s.active !== 'N', 'aria-label': 'Ενεργή' });
+    return el('tr', {}, el('td', {}, name), el('td', {}, mins), el('td', {}, price), el('td', {}, color), el('td', {}, act),
+      el('td', {}, el('button', { type: 'button', class: 'primary', onclick: save('services', () => ({ id: s.id, name: name.value,
+        minutes: mins.value, price: price.value === '' ? null : price.value, color: color.value, active: act.checked ? 'Y' : 'N' })) }, 'Αποθήκευση')));
+  };
+  const offRes = el('select', {}, el('option', { value: '' }, 'Όλοι (το ιατρείο κλειστό)'), options(S.resources, 'id', (r) => r.name));
+  const offFrom = el('input', { type: 'date', value: today() });
+  const offTo = el('input', { type: 'date', value: today() });
+  const offWhy = el('input', { placeholder: 'π.χ. άδεια, αργία' });
+  const sets = S.settings.map((s) => [s.name, el('input', { value: s.value || '', class: 'w9', 'aria-label': s.name })]);
+  const SETTING = { SLOT_MIN: 'Βήμα του ημερολογίου (λεπτά)', MAX_FILE_MB: 'Μέγιστο αρχείο (MB)', UPLOAD_HOURS: 'Ημιτελή ανεβάσματα: σβήνονται μετά από (ώρες)' };
+  show(el('h1', {}, 'Ρυθμίσεις'),
+    el('h2', {}, 'Ιατροί, αίθουσες, μηχανήματα και οι ώρες τους'),
+    el('p', { class: 'muted' }, 'Οι ώρες ανά ημέρα, π.χ. 09:00-14:00 17:00-20:00 · κενό: κλειστό.'),
+    table([['Όνομα'], ['Είδος'], ['Χρήστης'], ['Χρώμα'], ['Ενεργός'], ...[1, 2, 3, 4, 5, 6, 7].map((dw) => [DAYS[dw].slice(0, 3)]), ['']],
+      [...S.resources.map(resRow), resRow({})]),
+    el('h2', {}, 'Υπηρεσίες'),
+    table([['Όνομα'], ['Λεπτά'], ['Τιμή €'], ['Χρώμα'], ['Ενεργή'], ['']], [...S.services.map(svcRow), svcRow({})]),
+    el('h2', {}, 'Ημέρες κλειστά'),
+    el('div', { class: 'panel row' }, el('label', {}, 'Ποιος', offRes), el('label', {}, 'Από', offFrom), el('label', {}, 'Έως', offTo),
+      el('label', {}, 'Λόγος', offWhy), el('button', { type: 'button', class: 'primary', onclick: save('off', () => ({ resource_id: offRes.value,
+        from: offFrom.value, to: offTo.value, reason: offWhy.value })) }, 'Προσθήκη')),
+    table([['Ποιος'], ['Από'], ['Έως'], ['Λόγος'], ['']], S.off.map((o) => el('tr', {},
+      el('td', {}, o.resource_name || 'Όλοι'), el('td', {}, day(o.day_from)), el('td', {}, day(o.day_to)), el('td', {}, o.reason || ''),
+      el('td', {}, el('button', { type: 'button', class: 'danger', onclick: save(`off/${o.id}/drop`, () => ({}), 'Αφαιρέθηκε') }, 'Αφαίρεση'))))),
+    el('h2', {}, 'Γενικά'),
+    el('div', { class: 'panel row' }, sets.map(([n, i]) => el('label', {}, SETTING[n] || n, i)),
+      el('button', { type: 'button', class: 'primary', onclick: save('settings', () => Object.fromEntries(sets.map(([n, i]) => [n, i.value]))) }, 'Αποθήκευση')));
+}
+
+// -- the users (an admin): who of the bank's users may come here, with which role ---------------------------
+
+async function usersPage(params, live) {
+  const rows = await api('users');
+  if (!live()) return;
+  const row = (u) => {
+    const name = el('input', { value: u.username || '', readonly: !!u.username, class: 'w9', 'aria-label': 'Χρήστης' });
+    const full = el('input', { value: u.full_name || '', 'aria-label': 'Ονοματεπώνυμο' });
+    const role = el('select', { 'aria-label': 'Ρόλος' }, ROLES.map((r) => el('option', { value: r }, ROLE[r])));
+    role.value = u.role || 'DESK';
+    const act = el('input', { type: 'checkbox', checked: u.active !== 'N', 'aria-label': 'Ενεργός' });
+    return el('tr', {}, el('td', {}, name), el('td', {}, full), el('td', {}, role), el('td', {}, act),
+      el('td', { class: 'hide-phone' }, day(u.last_login)),
+      el('td', {}, el('button', { type: 'button', class: 'primary', onclick: async () => {
+        try { await api('users', { username: name.value, full_name: full.value, role: role.value, active: act.checked ? 'Y' : 'N' }); toast('Αποθηκεύτηκε'); route(); } catch (e) { fail(e); }
+      } }, 'Αποθήκευση')));
+  };
+  show(el('h1', {}, 'Χρήστες'),
+    el('p', { class: 'muted' }, 'Οι χρήστες είναι του bank (ο κωδικός τους ελέγχεται εκεί). Εδώ: ποιος μπαίνει και με ποιον ρόλο. ',
+      'Γραμματεία: πελάτες και ραντεβού · Ιατρός: και τα αρχεία (ακτινογραφίες, υπέρηχοι, εξετάσεις) · Διαχειριστής: και οι ρυθμίσεις.'),
+    table([['Χρήστης'], ['Ονοματεπώνυμο'], ['Ρόλος'], ['Ενεργός'], ['Τελευταία είσοδος', 'hide-phone'], ['']], [...rows.map(row), row({})]));
+}
+
+// -- the router ----------------------------------------------------------------------------------------------
+
+const PAGES = {
+  diary: diaryPage,
+  clients: (p, live) => (may('DESK') ? clientsPage(p, live) : (location.hash = '#/diary')),
+  client: (p, live, id) => clientPage(p, live, id),
+  setup: setupPage,
+  users: usersPage,
+};
+
+let routeGen = 0;
+async function route() {
+  const gen = ++routeGen;
+  const hash = location.hash || '#/diary';
+  frame(hash);
+  document.querySelectorAll('dialog').forEach((d) => d.close());
+  if (!session) { loginPage(); return; }
+  const [path, qs] = hash.slice(2).split('?');
+  const [name, id] = path.split('/');
+  const page = PAGES[name];
+  if (!page) { location.hash = '#/diary'; return; }
+  try { await page(new URLSearchParams(qs || ''), () => gen === routeGen, id); } catch (e) { fail(e); }
+}
+
+$('#logout').addEventListener('click', () => logout(true));
+window.addEventListener('hashchange', route);
+route();

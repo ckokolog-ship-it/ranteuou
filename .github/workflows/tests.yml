@@ -1,5 +1,6 @@
 # tests.yml -- the tests of the appointments on every pull request and on main: an Oracle Free
-# in a container, the user RV, INSTALL.sql demo (twice: a second run must be safe), then pytest (the database).
+# in a container, the user RV, INSTALL.sql demo (twice: a second run must be safe), the jar rv-api, then pytest
+# (the database, the REST, the pages in Chromium).
 # The passwords: random in each run, masked in the log; none in the repo.
 name: tests
 
@@ -32,12 +33,28 @@ jobs:
       - name: Oracle Free (start)
         run: docker run -d --name ora -p 1521:1521 -e ORACLE_PASSWORD="$SYS_PW" gvenzl/oracle-free:slim-faststart
 
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
-      - name: Python
-        run: pip install oracledb pytest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Python, Playwright
+        run: |
+          pip install oracledb pytest
+          npm install --no-save --no-package-lock playwright@1.63.0
+          npx playwright install --with-deps chromium
+
+      - name: rv-api (the jar)
+        run: cd api && ./mvnw -q -B package -DskipTests
 
       - name: Oracle Free (ready)
         run: |

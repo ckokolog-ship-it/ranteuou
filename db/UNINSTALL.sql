@@ -19,6 +19,7 @@ drop table rv_off purge;
 drop table rv_hours purge;
 drop table rv_service purge;
 drop table rv_resource purge;
+drop table rv_ticket purge;
 drop table rv_session purge;
 drop table rv_user purge;
 drop table rv_setting purge;

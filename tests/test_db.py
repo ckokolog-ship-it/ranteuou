@@ -79,7 +79,7 @@ def test_installed(cur):
     cur.execute("select count(*) from user_objects where status <> 'VALID'")
     assert cur.fetchone()[0] == 0
     cur.execute("select count(*) from user_tables where table_name like 'RV\\_%' escape '\\'")
-    assert cur.fetchone()[0] == 11
+    assert cur.fetchone()[0] == 12
     cur.execute("select securefile from user_lobs where table_name = 'RV_FILE' and column_name = 'CONTENT'")
     assert cur.fetchone()[0] == 'YES'
     cur.execute("select name, value from rv_setting order by name")
