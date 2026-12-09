@@ -1,0 +1,63 @@
+# tests.yml -- the tests of the appointments on every pull request and on main: an Oracle Free
+# in a container, the user RV, INSTALL.sql demo (twice: a second run must be safe), then pytest (the database).
+# The passwords: random in each run, masked in the log; none in the repo.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Passwords (random, this run only)
+        run: |
+          SYS_PW="S$(openssl rand -hex 12)"
+          RV_PW="R$(openssl rand -hex 12)"
+          echo "::add-mask::$SYS_PW"
+          echo "::add-mask::$RV_PW"
+          echo "SYS_PW=$SYS_PW" >> "$GITHUB_ENV"
+          echo "RV_PW=$RV_PW" >> "$GITHUB_ENV"
+
+      - name: Oracle Free (start)
+        run: docker run -d --name ora -p 1521:1521 -e ORACLE_PASSWORD="$SYS_PW" gvenzl/oracle-free:slim-faststart
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Python
+        run: pip install oracledb pytest
+
+      - name: Oracle Free (ready)
+        run: |
+          for i in $(seq 90); do
+            docker exec ora healthcheck.sh >/dev/null 2>&1 && exit 0
+            sleep 5
+          done
+          docker logs ora | tail -50
+          exit 1
+
+      - name: The user RV and INSTALL.sql demo (twice)
+        run: |
+          docker cp db ora:/tmp/rvdb
+          docker exec -u root ora chmod -R a+rX /tmp/rvdb
+          sq() { docker exec -i -w /tmp/rvdb -e NLS_LANG=GREEK_GREECE.AL32UTF8 ora sqlplus -s -L "$@"; }
+          echo "$RV_PW" | sq "system/$SYS_PW@localhost:1521/FREEPDB1" @CREATE_USER.sql
+          for run in 1 2; do
+            sq "rv/$RV_PW@localhost:1521/FREEPDB1" @INSTALL.sql demo | tee install.log
+            grep -q '== RV INSTALL OK' install.log
+          done
+
+      - name: pytest
+        run: RV_DSN="rv/$RV_PW@localhost:1521/FREEPDB1" python -m pytest -q -p no:cacheprovider -rs tests

@@ -1,0 +1,44 @@
+-- RV_REPORT.sql -- what the pages show (views):
+--   RV_AGENDA        each appointment with its client, resource, service and its files (how many)
+--   RV_CLIENT_FILES  the files of the clients, without their content (ready or hidden; not those half-uploaded)
+--   RV_DAY           each day of each resource: appointments, minutes booked, those that did not come, cancelled
+--   RV_CLIENT_LAST   each client: the last and the next appointment, how many visits, how many files
+
+create or replace view rv_agenda as
+select a.id, a.starts_at, a.ends_at, trunc(a.starts_at) day, a.status, a.note, a.cancel_reason,
+       a.client_id, c.last_name, c.first_name, c.phone, c.amka,
+       a.resource_id, r.name resource_name, r.kind resource_kind, r.color resource_color,
+       a.service_id, s.name service_name, s.color service_color, s.price,
+       round((a.ends_at - a.starts_at) * 1440) minutes,
+       (select count(*) from rv_file f where f.appt_id = a.id and f.status = 'R') files,
+       a.created_at, a.created_by, a.changed_at, a.changed_by
+from rv_appt a
+join rv_client c on c.id = a.client_id
+join rv_resource r on r.id = a.resource_id
+join rv_service s on s.id = a.service_id;
+
+create or replace view rv_client_files as
+select f.id, f.client_id, f.appt_id, f.kind, f.file_name, f.mime, f.bytes, f.sha256, f.taken_on, f.note,
+       f.status, f.hide_reason, f.created_at, f.created_by, a.starts_at appt_at
+from rv_file f
+left join rv_appt a on a.id = f.appt_id
+where f.status in ('R', 'H');
+
+create or replace view rv_day as
+select trunc(a.starts_at) day, a.resource_id, r.name resource_name,
+       count(case when a.status not in ('X', 'N') then 1 end) appts,
+       nvl(round(sum(case when a.status not in ('X', 'N') then (a.ends_at - a.starts_at) * 1440 end)), 0) minutes,
+       count(case when a.status = 'N' then 1 end) missed,
+       count(case when a.status = 'X' then 1 end) cancelled
+from rv_appt a
+join rv_resource r on r.id = a.resource_id
+group by trunc(a.starts_at), a.resource_id, r.name;
+
+create or replace view rv_client_last as
+select c.id client_id, c.last_name, c.first_name, c.phone, c.amka, c.active,
+       (select max(a.starts_at) from rv_appt a where a.client_id = c.id and a.status = 'D') last_visit,
+       (select min(a.starts_at) from rv_appt a
+         where a.client_id = c.id and a.status in ('B', 'C') and a.starts_at >= sysdate) next_appt,
+       (select count(*) from rv_appt a where a.client_id = c.id and a.status = 'D') visits,
+       (select count(*) from rv_file f where f.client_id = c.id and f.status = 'R') files
+from rv_client c;
