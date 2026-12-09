@@ -49,7 +49,7 @@ jobs:
 
       - name: Python, Playwright
         run: |
-          pip install oracledb pytest
+          pip install oracledb pytest pyyaml
           npm install --no-save --no-package-lock playwright@1.63.0
           npx playwright install --with-deps chromium
 

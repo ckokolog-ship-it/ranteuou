@@ -119,3 +119,25 @@ exec rv_core.set_status(:id, 'X', 'δεν μπορεί');
 - Κάθε άνοιγμα γράφεται μία φορά στο `RV_ACCESS` (όχι για κάθε κομμάτι ενός βίντεο).
 
 Μετά από μια νέα έκδοση: ξανά `@INSTALL.sql` (προσθέτει ό,τι λείπει, π.χ. τον πίνακα `RV_TICKET`).
+
+## 10. Στο lab: k3s (θύρα 8700) και το `lab_update rv`
+
+Το rv-api τρέχει στο k3s όπως το ee: 2 αντίγραφα, στη θύρα **8700** κάθε κόμβου (`http://192.168.178.211:8700/web/`) και στο DR (`http://192.168.182.211:8700/web/`). Η βάση είναι η RVPDB στο Data Guard (`rv_rw`: όποια είναι primary). Ο κωδικός του RV είναι στο Secret `rv-db`: το ζητά το `deploy.sh` την πρώτη φορά και δεν γράφεται σε αρχείο. Οι κωδικοί των χρηστών ελέγχονται στο bk-api του ίδιου cluster.
+
+Μία φορά, στο forms1 ως oracle, το όνομα `RV_DB` στο wallet του Forms (για το `lab_update`, ώστε να τρέχει μόνο του το `INSTALL.sql` όταν αλλάζει το `db/`):
+
+```bash
+cd ~/bank && ALIAS=RV_DB SECTION=rv DBUSER=rv DBHOST=192.168.178.221 SERVICE=rv_rw bash forms/bk_wallet.sh
+cd ~/bank && ALIAS=RV_DB SERVICE=rv_rw CHECK=rv_appt bash dg/apps_forms.sh
+```
+
+Μετά, ως chris στο forms1:
+
+```bash
+lab_update rv            # build, image στους κόμβους και στο appdr, deploy: ζητά τον κωδικό του RV (πρώτη φορά)
+lab_update --check       # απαντούν όλα;
+```
+
+Με το χέρι (χωρίς `lab_update`): `sudo ./k3s/ship.sh` και μετά, στον k3s1, `sudo ~/rv-k3s/deploy.sh <tag>`. Επίσης `deploy.sh --status`, `--undo` (πίσω στην προηγούμενη έκδοση), `--password` (νέος κωδικός του RV).
+
+Τα αρχεία ανεβαίνουν κομμάτι-κομμάτι, άρα κάθε κομμάτι μπορεί να πάει σε άλλο αντίγραφο: όλα είναι στη βάση. Η μνήμη κάθε αντιγράφου: έως 768 MB.
