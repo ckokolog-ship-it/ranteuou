@@ -1,0 +1,355 @@
+"""test_api.py -- rv-api (api/, rv-api.jar) on a live database, with a little bank of its own (fake_bank.py) for
+the passwords:
+
+    (cd api && mvn -q -B package -DskipTests)
+    RV_DSN=rv/<password>@localhost:1521/FREEPDB1 python3 -m pytest -q tests
+
+Its users tst_* (ADMIN, DOCTOR, DESK, VIEW), its doctor, service and clients "(lab) tst" are made here and removed
+at the end, with their appointments and files (in 2099). Without RV_DSN, java or the jar: skipped.
+"""
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+import pytest
+
+from fake_bank import FakeBank
+
+oracledb = pytest.importorskip('oracledb')
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+JAR = os.path.join(HERE, '..', 'api', 'target', 'rv-api.jar')
+DSN = os.environ.get('RV_DSN')
+pytestmark = pytest.mark.skipif(not DSN or not shutil.which('java') or not os.path.exists(JAR),
+                                reason='RV_DSN, java and api/target/rv-api.jar needed')
+
+PW = {'tst_adm': 'pa-adm', 'tst_doc': 'pa-doc', 'tst_desk': 'pa-desk', 'tst_vw': 'pa-vw', 'tst_out': 'pa-out',
+      'tst_lock': 'pa-lock'}
+ROLE = {'tst_adm': 'ADMIN', 'tst_doc': 'DOCTOR', 'tst_desk': 'DESK', 'tst_vw': 'VIEW', 'tst_lock': 'DESK'}
+MON = datetime.date(2099, 6, 1)          # a Monday, where nothing else is
+assert MON.isoweekday() == 1
+TAG = '(lab) tst'
+PAST = (datetime.date.today() - datetime.timedelta(days=10)).isoformat()      # (an exam: never in the future)
+
+
+def db():
+    user, rest = DSN.split('/', 1)
+    pw, where = rest.rsplit('@', 1)
+    return oracledb.connect(user=user, password=pw, dsn=where)
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def clean(cur):
+    like = '%' + TAG
+    cur.execute("delete from rv_ticket where username like 'tst\\_%' escape '\\'")
+    for t in ('rv_access', 'rv_file', 'rv_appt'):
+        cur.execute(f"delete from {t} where client_id in (select id from rv_client where last_name like :l)", l=like)
+    cur.execute("delete from rv_appt where resource_id in (select id from rv_resource where name like :l)", l=like)
+    cur.execute("delete from rv_client where last_name like :l", l=like)
+    cur.execute("delete from rv_hours where resource_id in (select id from rv_resource where name like :l)", l=like)
+    cur.execute("delete from rv_off where resource_id in (select id from rv_resource where name like :l)", l=like)
+    cur.execute("delete from rv_resource where name like :l", l=like)
+    cur.execute("delete from rv_service where name like :l", l=like)
+    cur.execute("delete from rv_session where username like 'tst\\_%' escape '\\'")
+    cur.execute("delete from rv_user where username like 'tst\\_%' escape '\\'")
+
+
+@pytest.fixture(scope='module')
+def env():
+    c = db()
+    cur = c.cursor()
+    clean(cur)
+    for u, r in ROLE.items():
+        cur.callproc('rv_auth.set_user', [u, 'Δοκιμή ' + u, r, 'Y'])
+    c.commit()
+    bank = FakeBank(PW, locked={'tst_lock'})
+    user, rest = DSN.split('/', 1)
+    pw, where = rest.rsplit('@', 1)
+    port = free_port()
+    e = dict(os.environ, RV_API_PORT=str(port), RV_API_BIND='127.0.0.1', RV_DB_URL='jdbc:oracle:thin:@//' + where,
+             RV_DB_USER=user, RV_DB_PASSWORD=pw, RV_BANK_URL=bank.url)
+    log = open(os.path.join(HERE, '..', 'api', 'target', 'rv-api-test.log'), 'wb')     # (what the service said)
+    proc = subprocess.Popen(['java', '-jar', JAR], env=e, stdout=log, stderr=subprocess.STDOUT)
+    base = 'http://127.0.0.1:%d' % port
+    for _ in range(120):
+        try:
+            urllib.request.urlopen(base + '/api/health', timeout=2)
+            break
+        except OSError:
+            time.sleep(0.5)
+    else:
+        proc.kill()
+        pytest.fail('rv-api did not start: see api/target/rv-api-test.log')
+    out = {'base': base, 'bank': bank, 'db': c}
+    yield out
+    proc.terminate()
+    proc.wait(10)
+    log.close()
+    bank.close()
+    clean(cur)
+    c.commit()
+    c.close()
+
+
+def call(env, path, body=None, token=None, raw=None, headers=None):
+    data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+    req = urllib.request.Request(env['base'] + '/api/' + path, method='POST' if data is not None else 'GET', data=data)
+    req.add_header('Content-Type', 'application/octet-stream' if raw is not None else 'application/json')
+    if token:
+        req.add_header('Authorization', 'Bearer ' + token)
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        b = e.read()
+        try:
+            return e.code, json.loads(b or b'{}')
+        except ValueError:
+            return e.code, {'raw': b}
+
+
+def login(env, name):
+    s, r = call(env, 'auth/login', {'username': name, 'password': PW[name]})
+    assert s == 200, r
+    return r['token']
+
+
+@pytest.fixture(scope='module')
+def tok(env):
+    return {u: login(env, u) for u in ROLE if u != 'tst_lock'}
+
+
+@pytest.fixture(scope='module')
+def place(env, tok):
+    """a doctor working Monday 9:00-14:00, a service of 30', made through the REST (ADMIN)"""
+    a = tok['tst_adm']
+    s, r = call(env, 'resources', {'name': 'Ιατρός ' + TAG, 'kind': 'D', 'color': '#336699', 'active': 'Y'}, a)
+    assert s == 200, r
+    doc = r['id']
+    s, r = call(env, f'resources/{doc}/hours', [{'dow': 1, 'from': 540, 'to': 840}], a)
+    assert s == 200, r
+    s, r = call(env, 'services', {'name': 'Επίσκεψη ' + TAG, 'minutes': 30, 'price': '40.5', 'active': 'Y'}, a)
+    assert s == 200, r
+    return {'doc': doc, 'svc': r['id']}
+
+
+def new_client(env, tok, first='Άλφα', **kw):
+    s, r = call(env, 'clients', dict({'last_name': 'Πελάτης ' + TAG, 'first_name': first, 'phone': '6900000999'}, **kw),
+                tok['tst_desk'])
+    assert s == 200, r
+    return r
+
+
+def test_the_login_through_the_bank(env):
+    s, r = call(env, 'auth/login', {'username': 'TST_DESK', 'password': PW['tst_desk']})
+    assert s == 200 and r['role'] == 'DESK' and r['username'] == 'tst_desk' and len(r['token']) > 30
+    assert 't-tst_desk' in env['bank'].logouts                   # (its session at the bank: closed at once)
+    s, r = call(env, 'auth/login', {'username': 'tst_desk', 'password': 'wrong'})
+    assert s == 401 and r['error'] == 'bad_login'
+    s, r = call(env, 'auth/login', {'username': 'tst_out', 'password': PW['tst_out']})
+    assert s == 403 and r['error'] == 'RV-140'                    # (right at the bank, not a user here)
+    s, r = call(env, 'auth/login', {'username': 'tst_lock', 'password': PW['tst_lock']})
+    assert s == 423
+    env['bank'].mode = 'gone'
+    try:
+        s, r = call(env, 'auth/login', {'username': 'tst_desk', 'password': PW['tst_desk']})
+        assert s == 503
+    finally:
+        env['bank'].mode = 'up'
+
+
+def test_a_session(env, tok):
+    assert call(env, 'me')[0] == 401
+    assert call(env, 'me', token='x' * 40)[0] == 401
+    s, r = call(env, 'me', token=tok['tst_doc'])
+    assert s == 200 and r == {'username': 'tst_doc', 'role': 'DOCTOR'}
+    t = login(env, 'tst_vw')
+    assert call(env, 'auth/logout', {}, t)[0] == 200
+    assert call(env, 'me', token=t)[0] == 401
+
+
+def test_the_roles(env, tok, place):
+    v, d = tok['tst_vw'], tok['tst_desk']
+    assert call(env, 'clients', token=v)[0] == 403
+    assert call(env, 'clients', {'last_name': 'x', 'first_name': 'y'}, v)[0] == 403
+    assert call(env, 'setup', token=d)[0] == 403
+    assert call(env, 'users', token=d)[0] == 403
+    assert call(env, 'services', {'name': 'x', 'minutes': 30}, d)[0] == 403
+    assert call(env, 'resources', {'name': 'x'}, tok['tst_doc'])[0] == 403
+    s, r = call(env, 'lists', token=v)
+    assert s == 200 and any(x['id'] == place['doc'] for x in r['resources']) and r['slot_min'] == 15
+
+
+def test_clients(env, tok):
+    c = new_client(env, tok, 'Γάμμα', amka='01018000008' if False else None, birth_date='1980-01-01', email='a@example.org')
+    assert c['first_name'] == 'Γάμμα' and c['birth_date'] == '1980-01-01' and c['appts'] == [] and 'files' not in c
+    d = tok['tst_desk']
+    s, r = call(env, f'clients/{c["id"]}', dict(c, phone='2100000000', note='σημείωση'), d)
+    assert s == 200 and r['phone'] == '2100000000' and r['note'] == 'σημείωση'
+    s, r = call(env, 'clients', {'last_name': 'Λάθος ' + TAG, 'first_name': 'Α', 'amka': '12345678901'}, d)
+    assert s == 400 and r['error'].startswith('RV-'), r
+    s, r = call(env, 'clients?q=' + urllib.request.quote('γάμμα πελάτης'), token=d)
+    assert s == 200 and [x['id'] for x in r] == [c['id']]
+    s, r = call(env, 'clients?q=2100000000', token=d)
+    assert c['id'] in [x['id'] for x in r]
+    s, r = call(env, f'clients/{c["id"]}/active', {'active': 'N'}, d)
+    assert s == 200 and r['active'] == 'N'
+    assert call(env, 'clients/999999999', token=d)[0] == 404
+    # the doctor sees the files too; the admin who looked
+    assert 'files' in call(env, f'clients/{c["id"]}', token=tok['tst_doc'])[1]
+    s, r = call(env, f'clients/{c["id"]}', token=tok['tst_adm'])
+    assert {'tst_desk', 'tst_doc'} <= {x['username'] for x in r['access'] if x['action'] == 'VIEW'}
+
+
+def test_book_move_status(env, tok, place):
+    d = tok['tst_desk']
+    c = new_client(env, tok, 'Δέλτα')
+    day = MON.isoformat()
+    s, slots = call(env, f'slots?resource_id={place["doc"]}&service_id={place["svc"]}&day={day}', token=d)
+    assert s == 200 and slots[0]['starts_at'] == day + 'T09:00' and slots[-1]['starts_at'] == day + 'T13:30'
+    s, a = call(env, 'appts', {'client_id': c['id'], 'resource_id': place['doc'], 'service_id': place['svc'],
+                               'starts_at': day + 'T09:00', 'note': 'πρώτη'}, d)
+    assert s == 200 and a['status'] == 'B' and a['ends_at'] == day + 'T09:30' and a['created_by'] == 'tst_desk'
+    c2 = new_client(env, tok, 'Έψιλον')
+    s, r = call(env, 'appts', {'client_id': c2['id'], 'resource_id': place['doc'], 'service_id': place['svc'],
+                               'starts_at': day + 'T09:15'}, d)
+    assert s == 400 and r['error'] == 'RV-123'                    # (the doctor is busy)
+    s, r = call(env, 'appts', {'client_id': c2['id'], 'resource_id': place['doc'], 'service_id': place['svc'],
+                               'starts_at': day + 'T15:00'}, d)
+    assert s == 400 and r['error'] == 'RV-121'                    # (out of the hours)
+    s, r = call(env, 'appts', {'client_id': c2['id'], 'resource_id': place['doc'], 'service_id': place['svc'],
+                               'starts_at': day + 'T15:00', 'force': True}, d)
+    assert s == 200, r
+    s, r = call(env, f'appts/{a["id"]}/move', {'starts_at': day + 'T10:00'}, d)
+    assert s == 200 and r['starts_at'] == day + 'T10:00'
+    s, r = call(env, f'appts/{a["id"]}/status', {'status': 'X'}, d)
+    assert s == 400 and r['error'] == 'RV-129'                    # (a reason for a cancel)
+    s, r = call(env, f'appts/{a["id"]}/status', {'status': 'C'}, d)
+    assert s == 200 and r['status'] == 'C'
+    s, r = call(env, f'appts/{a["id"]}/note', {'note': 'δεύτερη'}, d)
+    assert s == 200 and r['note'] == 'δεύτερη' and r['changed_by'] == 'tst_desk'
+    s, r = call(env, f'appts/{a["id"]}/status', {'status': 'D'}, d)
+    assert s == 400 and r['error'] == 'RV-128'                    # (C to D: not without A)
+    # the diary: all for the desk, who and when for VIEW
+    s, r = call(env, f'agenda?from={day}&to={day}&resource_id={place["doc"]}', token=d)
+    assert s == 200 and len(r['rows']) == 2 and r['rows'][0]['phone'] == '6900000999'
+    s, r = call(env, f'agenda?from={day}&to={day}&resource_id={place["doc"]}', token=tok['tst_vw'])
+    assert s == 200 and len(r['rows']) == 2 and 'phone' not in r['rows'][0] and 'note' not in r['rows'][0]
+    assert call(env, f'agenda?from={day}&to=2099-12-31', token=d)[0] == 400
+    assert call(env, 'slots?resource_id=1', token=tok['tst_vw'])[0] == 403
+
+
+def test_setup(env, tok, place):
+    a = tok['tst_adm']
+    s, r = call(env, 'off', {'resource_id': place['doc'], 'from': '2099-06-08', 'to': '2099-06-08', 'reason': 'άδεια'}, a)
+    assert s == 200
+    off = r['id']
+    s, slots = call(env, f'slots?resource_id={place["doc"]}&service_id={place["svc"]}&day=2099-06-08', token=a)
+    assert s == 200 and slots == []
+    assert call(env, f'off/{off}/drop', {}, a)[0] == 200
+    s, r = call(env, 'setup', token=a)
+    assert s == 200 and {'SLOT_MIN', 'MAX_FILE_MB'} <= {x['name'] for x in r['settings']}
+    assert [h for h in r['hours'] if h['resource_id'] == place['doc']] == [
+        {'resource_id': place['doc'], 'dow': 1, 'min_from': 540, 'min_to': 840}]
+    assert call(env, f'resources/{place["doc"]}/hours', {'dow': 1}, a)[0] == 400
+    s, r = call(env, 'users', {'username': 'tst_out', 'full_name': 'Νέος', 'role': 'VIEW', 'active': 'Y'}, a)
+    assert s == 200
+    assert 'tst_out' in [u['username'] for u in call(env, 'users', token=a)[1]]
+    assert call(env, 'users', {'username': 'tst_out', 'role': 'BOSS'}, a)[0] == 400
+    s, r = call(env, 'settings', {'SLOT_MIN': 'abc'}, a)
+    assert s == 400 and r['error'] == 'RV-190'
+
+
+def test_files(env, tok, place):
+    doc = tok['tst_doc']
+    c = new_client(env, tok, 'Ζήτα')
+    data = os.urandom(5 * 1024 * 1024 + 123)
+    assert call(env, f'clients/{c["id"]}/files', {'kind': 'US', 'file_name': 'a.mp4', 'mime': 'video/mp4', 'bytes': 9},
+                tok['tst_desk'])[0] == 403
+    s, r = call(env, f'clients/{c["id"]}/files', {'kind': 'PDF', 'file_name': 'a.mp4', 'mime': 'video/mp4', 'bytes': 9}, doc)
+    assert s == 400 and r['error'] == 'RV-132'
+    s, r = call(env, f'clients/{c["id"]}/files', {'kind': 'US', 'file_name': 'υπέρηχος 1.mp4', 'mime': 'video/mp4',
+                                                  'bytes': len(data), 'taken_on': PAST, 'note': 'κοιλιά'}, doc)
+    assert s == 200, r
+    f = r['id']
+    k = 2 * 1024 * 1024
+    for off in range(0, len(data), k):
+        s, r = call(env, f'files/{f}/chunk?offset={off}', token=doc, raw=data[off:off + k])
+        assert s == 200 and r['bytes'] == min(len(data), off + k), r
+    s, r = call(env, f'files/{f}/chunk?offset={k}', token=doc, raw=data[k:2 * k])
+    assert s == 200 and r['bytes'] == len(data)                   # (a piece sent twice: not written twice)
+    s, r = call(env, f'files/{f}/chunk?offset={len(data) + 5}', token=doc, raw=b'x')
+    assert s == 409
+    s, r = call(env, f'files/{f}/done', {}, doc)
+    assert s == 200 and r['sha256'] == hashlib.sha256(data).hexdigest() and r['bytes'] == len(data) and r['status'] == 'R'
+    assert call(env, f'files/{f}/chunk?offset={len(data)}', token=doc, raw=b'x')[0] == 404
+    # seen with a ticket: whole, a part (a video played from the middle), never without it
+    s, t = call(env, f'files/{f}/ticket', {}, doc)
+    assert s == 200 and t['url'].startswith(f'/api/files/{f}/content?t=')
+    with urllib.request.urlopen(env['base'] + t['url'], timeout=60) as r:
+        assert r.status == 200 and r.read() == data and r.headers['Content-Type'] == 'video/mp4'
+        assert r.headers['Accept-Ranges'] == 'bytes' and 'inline' in r.headers['Content-Disposition']
+    req = urllib.request.Request(env['base'] + t['url'], headers={'Range': 'bytes=1000-1999'})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        assert r.status == 206 and r.read() == data[1000:2000]
+        assert r.headers['Content-Range'] == f'bytes 1000-1999/{len(data)}'
+    req = urllib.request.Request(env['base'] + t['url'], headers={'Range': 'bytes=-10'})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        assert r.status == 206 and r.read() == data[-10:]
+    req = urllib.request.Request(env['base'] + t['url'], headers={'Range': f'bytes={len(data)}-'})
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req, timeout=60)
+    assert e.value.code == 416
+    for bad in (f'/api/files/{f}/content', f'/api/files/{f}/content?t=nope', f'/api/files/{f + 1}/content?t=' + t['url'].split('t=')[1]):
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(env['base'] + bad, timeout=60)
+        assert e.value.code in (403, 404), bad
+    assert call(env, f'files/{f}/ticket', {}, tok['tst_desk'])[0] == 403
+    # an HTML file: never shown in the page, downloaded
+    html = b'<script>alert(1)</script>'
+    s, r = call(env, f'clients/{c["id"]}/files', {'kind': 'OTHER', 'file_name': 'x.html', 'mime': 'text/html', 'bytes': len(html)}, doc)
+    h = r['id']
+    assert call(env, f'files/{h}/chunk?offset=0', token=doc, raw=html)[0] == 200
+    assert call(env, f'files/{h}/done', {}, doc)[0] == 200
+    u = call(env, f'files/{h}/ticket', {}, doc)[1]['url']
+    with urllib.request.urlopen(env['base'] + u, timeout=60) as r:
+        assert r.headers['Content-Type'] == 'application/octet-stream' and r.headers['Content-Disposition'].startswith('attachment')
+        assert r.headers['X-Content-Type-Options'] == 'nosniff' and 'sandbox' in r.headers['Content-Security-Policy']
+    # the card of the doctor; hidden; who did what
+    s, card = call(env, f'clients/{c["id"]}', token=doc)
+    assert [x['id'] for x in card['files']] == [h, f] or {x['id'] for x in card['files']} == {f, h}
+    assert call(env, f'files/{f}/note', {'taken_on': PAST, 'note': 'νέα'}, doc)[0] == 200
+    assert call(env, f'files/{h}/hide', {'reason': 'λάθος πελάτης'}, doc)[0] == 200
+    s, card = call(env, f'clients/{c["id"]}', token=tok['tst_adm'])
+    hid = [x for x in card['files'] if x['id'] == h][0]
+    assert hid['status'] == 'H' and hid['hide_reason'] == 'λάθος πελάτης'
+    acts = {(x['username'], x['action'], x['ref_id']) for x in card['access']}
+    assert {('tst_doc', 'ADD', f), ('tst_doc', 'GET', f), ('tst_doc', 'HIDE', h)} <= acts
+    gets = [x for x in card['access'] if x['action'] == 'GET' and x['ref_id'] == f]
+    assert len(gets) == 1                                         # (once: not for each part of the video)
+
+
+def test_health_and_the_pages(env):
+    with urllib.request.urlopen(env['base'] + '/api/health', timeout=10) as r:
+        assert json.loads(r.read()) == {'ok': True}
+    with urllib.request.urlopen(env['base'] + '/web/', timeout=10) as r:
+        page = r.read().decode()
+        assert 'app.js' in page and "default-src 'self'" in r.headers['Content-Security-Policy']
+    with urllib.request.urlopen(env['base'] + '/web/app.js', timeout=10) as r:
+        assert 'rv.session' in r.read().decode()

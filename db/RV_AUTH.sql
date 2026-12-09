@@ -27,6 +27,15 @@ create table if not exists rv_session (
 );
 create index if not exists rv_session_user_ix on rv_session (username);
 
+-- a ticket to see one file (a video, an image, a PDF in the page: <video src> sends no header of a session): its
+-- SHA-256 only, for one file and one user, a few minutes; any replica of rv-api finds it here
+create table if not exists rv_ticket (
+  token_hash  varchar2(64)   constraint rv_ticket_pk primary key,
+  username    varchar2(30)   not null,
+  file_id     number         not null,
+  expires_at  date           not null
+);
+
 create or replace package rv_auth as
   -- hours a session lasts after its last use
   c_hours constant number := 12;
@@ -42,6 +51,11 @@ create or replace package rv_auth as
   procedure check_session(p_token_hash varchar2, o_username out varchar2, o_role out varchar2);
 
   procedure close_session(p_token_hash varchar2);
+
+  -- a ticket for a file (c_ticket_min minutes); who it is for, on its use (RV-145: none, expired, not this file)
+  c_ticket_min constant number := 10;
+  procedure new_ticket(p_token_hash varchar2, p_username varchar2, p_file_id number);
+  function ticket_user(p_token_hash varchar2, p_file_id number) return varchar2;
 end rv_auth;
 /
 
@@ -106,6 +120,25 @@ create or replace package body rv_auth as
   procedure close_session(p_token_hash varchar2) is
   begin
     delete from rv_session where token_hash = p_token_hash;
+  end;
+
+  procedure new_ticket(p_token_hash varchar2, p_username varchar2, p_file_id number) is
+  begin
+    delete from rv_ticket where expires_at < sysdate;          -- (the old ones, while here)
+    insert into rv_ticket (token_hash, username, file_id, expires_at)
+    values (p_token_hash, lower(p_username), p_file_id, sysdate + c_ticket_min / 1440);
+  end;
+
+  function ticket_user(p_token_hash varchar2, p_file_id number) return varchar2 is
+    v varchar2(30);
+  begin
+    select t.username into v from rv_ticket t join rv_user u on u.username = t.username
+     where t.token_hash = p_token_hash and t.file_id = p_file_id and t.expires_at > sysdate and u.active = 'Y'
+       and u.role in ('DOCTOR', 'ADMIN');
+    return v;
+  exception
+    when no_data_found then
+      fail(45, 'το αρχείο δεν ανοίγει: άνοιξέ το ξανά από την καρτέλα');
   end;
 end rv_auth;
 /
