@@ -1,0 +1,13 @@
+# never in git: passwords, keys, wallets, the settings of a server
+*.pw
+*.env
+.env
+*.key
+*.properties
+wallet/
+secrets/
+# python, java, node
+__pycache__/
+.pytest_cache/
+target/
+node_modules/
