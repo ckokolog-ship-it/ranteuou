@@ -341,7 +341,7 @@ function apptDialog(L, a) {
     el('p', {}, tag(a.status), ' ', a.service_name, ' · ', a.resource_name, ' · ', day(a.starts_at),
       a.phone ? el('span', {}, ' · ', el('a', { href: 'tel:' + a.phone }, a.phone)) : null),
     desk ? el('p', {}, el('a', { href: '#/client/' + a.client_id, onclick: () => d.close() }, 'Η καρτέλα του πελάτη'),
-      may('DOCTOR') ? el('span', {}, ' · ', el('a', { href: `#/client/${a.client_id}?appt=${a.id}`, onclick: () => d.close() }, 'Επισύναψη αρχείων στο ραντεβού')) : null,
+      may('DOCTOR') ? el('span', {}, ' · ', el('a', { href: `#/client/${a.client_id}?appt=${a.id}`, onclick: () => d.close() }, 'Αρχεία / αγωγή του ραντεβού')) : null,
       a.files ? ` (${a.files} αρχεία στο ραντεβού)` : '') : null,
     desk && NEXT[a.status].length ? el('div', { class: 'buttons' }, NEXT[a.status].map((s) => el('button', {
       type: 'button', class: s === 'X' || s === 'N' ? 'danger' : (s === 'A' || s === 'D' ? 'primary' : null),
@@ -423,6 +423,7 @@ async function clientPage(params, live, id) {
       el('div', {}, el('div', { class: 'muted' }, 'Γέννηση'), day(c.birth_date) || '—'),
       el('div', {}, el('div', { class: 'muted' }, 'ΑΜΚΑ'), c.amka || '—')),
     c.note ? el('p', {}, c.note) : null,
+    c.meds ? allergiesPart(c) : null,
     el('div', { class: 'buttons' },
       el('button', { type: 'button', class: 'primary', onclick: () => { location.hash = '#/diary?client=' + c.id; } }, 'Νέο ραντεβού'),
       el('button', { type: 'button', onclick: () => clientDialog(c) }, 'Διόρθωση'),
@@ -435,11 +436,86 @@ async function clientPage(params, live, id) {
         el('td', {}, el('a', { href: `#/diary?day=${a.starts_at.slice(0, 10)}` }, day(a.starts_at))), el('td', {}, a.service_name),
         el('td', { class: 'hide-phone' }, a.resource_name), el('td', {}, tag(a.status)),
         el('td', { class: 'hide-phone' }, a.status === 'X' ? a.cancel_reason || '' : a.note || '')))),
+    c.meds ? medsPart(c, params) : null,
     c.files ? filesPart(c, L, params) : null,
-    c.access ? el('details', {}, el('summary', {}, `Ποιος είδε την καρτέλα (${c.access.length})`),
+    c.access ? el('details', { class: 'access' }, el('summary', {}, `Ποιος είδε την καρτέλα (${c.access.length})`),
       table([['Πότε'], ['Χρήστης'], ['Τι']], c.access.map((x) => el('tr', {},
         el('td', {}, day(x.at)), el('td', {}, x.username),
         el('td', {}, { VIEW: 'Καρτέλα', GET: 'Άνοιξε το αρχείο ', ADD: 'Ανέβασε το αρχείο ', HIDE: 'Έκρυψε το αρχείο ' }[x.action] + (x.what === 'FILE' ? x.ref_id : '')))))) : null);
+}
+
+// -- the medication of a client: its allergies (red, at its top), the drugs it takes, their history ------------
+// (a record of the practice: not a prescription, no check of interactions)
+
+function allergiesPart(c) {
+  const box = el('div', { class: 'allergy' + (c.allergies ? ' on' : ''), role: c.allergies ? 'alert' : null });
+  const view = () => box.replaceChildren(el('b', {}, 'Αλλεργίες: '), c.allergies || el('span', { class: 'muted' }, 'καμία γνωστή'),
+    el('button', { type: 'button', class: 'link', onclick: edit }, 'Αλλαγή'));
+  const edit = () => {
+    const t = el('input', { value: c.allergies || '', maxlength: 500, placeholder: 'π.χ. Πενικιλίνη, ασπιρίνη', 'aria-label': 'Αλλεργίες' });
+    box.replaceChildren(el('div', { class: 'row' }, el('label', { class: 'grow' }, 'Αλλεργίες', t),
+      el('button', { type: 'button', class: 'primary', onclick: async () => {
+        try { const r = await api(`clients/${c.id}/allergies`, { allergies: t.value }); c.allergies = r.allergies;
+          box.className = 'allergy' + (c.allergies ? ' on' : ''); view(); toast('Αποθηκεύτηκε'); } catch (e) { fail(e); }
+      } }, 'Αποθήκευση'), el('button', { type: 'button', onclick: view }, 'Άκυρο')));
+    t.focus();
+  };
+  view();
+  return box;
+}
+
+const MSTATE = { A: 'Λαμβάνει', E: 'Ολοκληρώθηκε', S: 'Διακόπηκε' };
+const span = (m) => day(m.start_on) + (m.stopped_on ? ' – ' + day(m.stopped_on) : m.end_on ? ' – ' + day(m.end_on) : ' –');
+
+function medsPart(c, params) {
+  const now = c.meds.filter((m) => m.state === 'A');
+  const past = c.meds.filter((m) => m.state !== 'A');
+  const stop = (m) => {
+    const why = el('input', { required: true, maxlength: 300, placeholder: 'π.χ. παρενέργεια, θεραπεύτηκε' });
+    const on = el('input', { type: 'date', value: today(), min: m.start_on.slice(0, 10) });
+    const d = dialog('Διακοπή: ' + m.drug, el('form', { class: 'stack', onsubmit: async (ev) => {
+      ev.preventDefault();
+      try { await api(`meds/${m.id}/stop`, { reason: why.value, on: on.value }); d.close(); toast('Η αγωγή διακόπηκε'); route(); } catch (e) { fail(e); }
+    } }, el('label', {}, 'Λόγος', why), el('label', {}, 'Ημέρα', on),
+    el('div', { class: 'buttons' }, el('button', { class: 'danger', type: 'submit' }, 'Διακοπή'))));
+    why.focus();
+  };
+  const row = (m) => el('tr', { class: m.state === 'S' ? 'x' : null },
+    el('td', {}, el('b', {}, m.drug), m.note ? el('div', { class: 'muted' }, m.note) : null),
+    el('td', {}, m.dose || ''), el('td', {}, m.how || ''), el('td', {}, span(m)),
+    el('td', { class: 'hide-phone' }, m.created_by, m.appt_at ? el('div', { class: 'muted' }, 'ραντεβού ' + day(m.appt_at)) : null),
+    el('td', {}, m.state === 'A'
+      ? el('button', { type: 'button', onclick: () => stop(m) }, 'Διακοπή')
+      : el('span', { title: m.stop_reason || '' }, MSTATE[m.state], m.stop_reason ? el('div', { class: 'muted' }, m.stop_reason) : null)));
+  const cols = [['Φάρμακο'], ['Δόση'], ['Οδηγίες'], ['Από – έως'], ['Ιατρός', 'hide-phone'], ['']];
+  // -- a new drug: its dose, how it is taken, from (today) until; in an appointment (the one opened from, if any)
+  const drug = el('input', { required: true, maxlength: 200, placeholder: 'π.χ. Amoxil' });
+  const dose = el('input', { maxlength: 100, placeholder: '500 mg' });
+  const how = el('input', { maxlength: 300, placeholder: '1 κάψουλα x3 μετά το φαγητό' });
+  const from = el('input', { type: 'date', value: today() });
+  const until = el('input', { type: 'date' });
+  const appt = el('select', {}, el('option', { value: '' }, '—'),
+    c.appts.filter((a) => a.status !== 'X').map((a) => el('option', { value: String(a.id) }, `${day(a.starts_at)} ${a.service_name}`)));
+  appt.value = params.get('appt') || '';
+  const note = el('input', { maxlength: 1000 });
+  const form = el('form', { class: 'panel stack', hidden: true, onsubmit: async (ev) => {
+    ev.preventDefault();
+    try {
+      await api(`clients/${c.id}/meds`, { drug: drug.value, dose: dose.value, how: how.value, start_on: from.value,
+        end_on: until.value, appt_id: appt.value, note: note.value });
+      toast('Η αγωγή γράφτηκε'); route();
+    } catch (e) { fail(e); }
+  } }, el('div', { class: 'grid2' }, el('label', {}, 'Φάρμακο', drug), el('label', {}, 'Δόση', dose),
+    el('label', {}, 'Οδηγίες λήψης', how), el('label', {}, 'Ραντεβού', appt),
+    el('label', {}, 'Από', from), el('label', {}, 'Έως (κενό: συνεχίζει)', until), el('label', {}, 'Σημείωση', note)),
+  el('div', { class: 'buttons' }, el('button', { class: 'primary', type: 'submit' }, 'Καταχώριση'),
+    el('button', { type: 'button', onclick: () => { form.hidden = true; } }, 'Άκυρο')));
+  return el('section', { class: 'meds' }, el('h2', {}, 'Φαρμακευτική αγωγή'),
+    now.length ? table(cols, now.map(row)) : el('p', { class: 'muted' }, 'Δεν λαμβάνει κάποιο φάρμακο (καταγεγραμμένο εδώ).'),
+    el('div', { class: 'buttons' }, el('button', { type: 'button', onclick: () => { form.hidden = false; drug.focus(); } }, 'Νέα αγωγή')),
+    form,
+    past.length ? el('details', {}, el('summary', {}, `Ιστορικό αγωγής (${past.length})`), table(cols, past.map(row))) : null,
+    el('p', { class: 'muted small' }, 'Καταγραφή του ιατρείου: δεν είναι συνταγή (ΗΔΙΚΑ) και δεν ελέγχει αλληλεπιδράσεις.'));
 }
 
 // -- the files of a client: uploaded in pieces, seen with a ticket, hidden ------------------------------------
