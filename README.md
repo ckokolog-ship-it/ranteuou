@@ -38,6 +38,8 @@ export NLS_LANG=GREEK_GREECE.AL32UTF8
 cd db
 sqlplus system@FREEPDB1 @CREATE_USER.sql       # ο χρήστης RV· ζητά τον κωδικό του
 sqlplus rv@FREEPDB1 @INSTALL.sql demo          # ή χωρίς demo
+# demo: γιατρός, υπηρεσίες, 6 πελάτες «(lab)», ραντεβού, και αρχεία ζωγραφισμένα από το tools/demo_files.py
+# (ακτινογραφίες θώρακα, γόνατου, χεριού, βίντεο υπερήχου, PDF εξετάσεων), αγωγή και αλλεργίες. Τίποτα πραγματικό.
 ```
 
 Αναλυτικά: [docs/ODIGIES.md](docs/ODIGIES.md).
