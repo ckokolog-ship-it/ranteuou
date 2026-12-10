@@ -60,7 +60,7 @@ def clean(cur):
     cur.execute("delete from rv_ticket where username like 'tst\\_%' escape '\\'")
     cur.execute("delete from rv_comment where file_id in (select f.id from rv_file f join rv_client c on c.id = f.client_id "
                 "where c.last_name like :l)", l=like)
-    for t in ('rv_access', 'rv_file', 'rv_appt'):
+    for t in ('rv_access', 'rv_med', 'rv_file', 'rv_appt'):
         cur.execute(f"delete from {t} where client_id in (select id from rv_client where last_name like :l)", l=like)
     cur.execute("delete from rv_appt where resource_id in (select id from rv_resource where name like :l)", l=like)
     cur.execute("delete from rv_client where last_name like :l", l=like)
@@ -404,6 +404,32 @@ def test_previews_and_comments(env, tok):
     assert [m['file_id'] for m in card['comments']] == [x['id']]
     s, card = call(env, f'clients/{c["id"]}', token=tok['tst_adm'])
     assert not [a for a in card['access'] if a['action'] == 'GET']                  # (the previews: not GET)
+
+
+def test_medication(env, tok):
+    doc = tok['tst_doc']
+    c = new_client(env, tok, 'Ιώτα')
+    today = datetime.date.today()
+    s, r = call(env, f'clients/{c["id"]}/meds', {'drug': 'Amoxil', 'dose': '500 mg', 'how': '1x3 για 7 ημέρες',
+                'start_on': today.isoformat(), 'end_on': (today + datetime.timedelta(6)).isoformat()}, doc)
+    assert s == 200 and [(m['drug'], m['state']) for m in r['meds']] == [('Amoxil', 'A')] and r['allergies'] is None
+    amox = r['meds'][0]['id']
+    s, r = call(env, f'clients/{c["id"]}/meds', {'drug': 'Lipitor', 'dose': '10 mg', 'how': 'το βράδυ'}, doc)
+    assert s == 200 and len(r['meds']) == 2
+    assert call(env, f'clients/{c["id"]}/meds', {'drug': ' '}, doc)[1]['error'] == 'RV-161'
+    assert call(env, f'clients/{c["id"]}/meds', {'drug': 'x'}, tok['tst_desk'])[0] == 403
+    assert call(env, f'meds/{amox}/stop', {'reason': ' '}, doc)[1]['error'] == 'RV-164'
+    s, r = call(env, f'meds/{amox}/stop', {'reason': 'εξάνθημα'}, doc)
+    assert s == 200 and [(m['drug'], m['state']) for m in r['meds']] == [('Lipitor', 'A'), ('Amoxil', 'S')]
+    assert call(env, f'meds/{amox}/stop', {'reason': 'ξανά'}, doc)[1]['error'] == 'RV-163'
+    assert call(env, 'meds/999999999/stop', {'reason': 'x'}, doc)[0] == 404
+    s, r = call(env, f'clients/{c["id"]}/allergies', {'allergies': 'Πενικιλίνη'}, doc)
+    assert s == 200 and r['allergies'] == 'Πενικιλίνη'
+    assert call(env, f'clients/{c["id"]}/allergies', {'allergies': 'x'}, tok['tst_desk'])[0] == 403
+    s, card = call(env, f'clients/{c["id"]}', token=doc)
+    assert card['allergies'] == 'Πενικιλίνη' and [m['stop_reason'] for m in card['meds']] == [None, 'εξάνθημα']
+    s, card = call(env, f'clients/{c["id"]}', token=tok['tst_desk'])
+    assert 'meds' not in card and 'allergies' not in card
 
 
 def test_health_and_the_pages(env):

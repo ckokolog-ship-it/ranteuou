@@ -54,6 +54,8 @@ import java.util.regex.Pattern;
  *   POST /api/files/{id}/hide {reason}   POST /api/files/{id}/note {taken_on, note}                    (DOCTOR)
  *   POST /api/clients/{id}/thumbs        the previews of its images: {file id: GET /api/files/{id}/thumb?t=...}
  *   POST /api/files/{id}/comments {body} a comment on an exam     POST /api/comments/{id}/drop (its writer)  (DOCTOR)
+ *   POST /api/clients/{id}/meds {drug, dose, how, start_on, end_on, appt_id, note}  a drug it takes      (DOCTOR)
+ *   POST /api/meds/{id}/stop {reason, on}   POST /api/clients/{id}/allergies {allergies}  (each: its medication)
  *   GET  /api/setup                      resources and their hours, services, days off, settings      (ADMIN)
  *   POST /api/resources {id, name, kind, username, color, active}   POST /api/resources/{id}/hours [{dow, from, to}]
  *   POST /api/services {id, name, minutes, price, color, active}    POST /api/off {resource_id, from, to, reason}
@@ -335,6 +337,7 @@ final class Api {
         Map<String, Object> out = new LinkedHashMap<>(cl.get(0));
         out.put("appts", Db.rows(c, AGENDA + " where client_id = ? order by starts_at desc", id));
         if (u.may("DOCTOR")) {
+            out.putAll(meds(c, id));
             out.put("files", Db.rows(c, """
                     select id, appt_id, kind, file_name, mime, bytes, taken_on, note, status, hide_reason, created_at,
                            created_by, appt_at, has_thumb, comments
@@ -412,6 +415,18 @@ final class Api {
                     }
                     return urls;
                 }
+                if (p.length == 3 && "meds".equals(p[2])) {
+                    need(u, "DOCTOR");
+                    callId(c, "rv_core.add_med(?, ?, ?, ?, ?, ?, ?, ?)", id, Http.text(in, "drug", false),
+                            Http.text(in, "dose", false), Http.text(in, "how", false), day(in, "start_on"),
+                            day(in, "end_on"), idOrNull(in, "appt_id"), Http.text(in, "note", false));
+                    return meds(c, id);
+                }
+                if (p.length == 3 && "allergies".equals(p[2])) {
+                    need(u, "DOCTOR");
+                    Db.exec(c, "begin rv_core.set_allergies(?, ?); end;", id, Http.text(in, "allergies", false));
+                    return meds(c, id);
+                }
                 if (p.length == 3 && "files".equals(p[2])) {
                     need(u, "DOCTOR");
                     Object b = in.get("bytes");
@@ -457,6 +472,18 @@ final class Api {
                         return comments(c, id);
                     }
                     default -> throw new Http.Fail(404, "not_found", "no such endpoint");
+                }
+            }
+            case "meds" -> {
+                need(u, "DOCTOR");
+                if (p.length == 3 && "stop".equals(p[2])) {
+                    long id = Http.id(p[1]);
+                    List<Map<String, Object>> m = Db.rows(c, "select client_id from rv_med where id = ?", id);
+                    if (m.isEmpty()) {
+                        throw new Http.Fail(404, "not_found", "Δεν υπάρχει αγωγή " + id);
+                    }
+                    Db.exec(c, "begin rv_core.stop_med(?, ?, ?); end;", id, Http.text(in, "reason", false), day(in, "on"));
+                    return meds(c, ((Number) m.get(0).get("client_id")).longValue());
                 }
             }
             case "comments" -> {
@@ -538,6 +565,20 @@ final class Api {
             }
         }
         throw new Http.Fail(404, "not_found", "no such endpoint");
+    }
+
+    // the medication of a client: its allergies, the drugs (taking them first, then the latest)
+    private static Map<String, Object> meds(Connection c, long clientId) throws SQLException {
+        Map<String, Object> out = new LinkedHashMap<>();
+        List<Map<String, Object>> a = Db.rows(c, "select allergies from rv_client where id = ?", clientId);
+        out.put("allergies", a.isEmpty() ? null : a.get(0).get("allergies"));
+        out.put("meds", Db.rows(c, """
+                select id, appt_id, drug, dose, how, start_on, end_on, note, stopped_on, stop_reason, created_at, created_by,
+                       stopped_by, appt_at, state
+                from rv_client_meds where client_id = ?
+                order by case state when 'A' then 0 else 1 end, nvl(stopped_on, nvl(end_on, start_on)) desc, id desc""",
+                clientId));
+        return out;
     }
 
     private static Object comments(Connection c, long fileId) throws SQLException {

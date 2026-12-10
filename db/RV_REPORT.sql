@@ -36,6 +36,14 @@ from rv_appt a
 join rv_resource r on r.id = a.resource_id
 group by trunc(a.starts_at), a.resource_id, r.name;
 
+-- the medication of each client: A taking it, E ended (its "until" passed), S stopped (its day, why)
+create or replace view rv_client_meds as
+select m.id, m.client_id, m.appt_id, m.drug, m.dose, m.how, m.start_on, m.end_on, m.note,
+       m.stopped_on, m.stop_reason, m.created_at, m.created_by, m.stopped_by, a.starts_at appt_at,
+       case when m.stopped_on is not null then 'S' when m.end_on < trunc(sysdate) then 'E' else 'A' end state
+from rv_med m
+left join rv_appt a on a.id = m.appt_id;
+
 create or replace view rv_client_last as
 select c.id client_id, c.last_name, c.first_name, c.phone, c.amka, c.active,
        (select max(a.starts_at) from rv_appt a where a.client_id = c.id and a.status = 'D') last_visit,

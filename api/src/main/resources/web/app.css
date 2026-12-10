@@ -123,4 +123,10 @@ a { color: var(--accent); }
 .comment { border-left: 3px solid var(--accent); padding: 2px 8px; }
 .comment .body { white-space: pre-wrap; overflow-wrap: anywhere; }
 button.link { border: 0; background: none; padding: 0 0 0 8px; font-size: 12px; text-decoration: underline; }
+/* the medication: the allergies, red when known */
+.allergy { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 10px 0; }
+.allergy.on { border-color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); color: var(--bad); }
+.allergy.on .link { color: var(--bad); }
+.allergy .grow { flex: 1; min-width: 200px; }
+.small { font-size: 12px; }
 @media (max-width: 860px) { .viewbox { grid-template-columns: 1fr; } .qrow { grid-template-columns: 1fr auto; } }

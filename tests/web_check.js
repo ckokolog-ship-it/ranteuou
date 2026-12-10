@@ -147,6 +147,31 @@ const errors = [];
   await doc.keyboard.press('Escape');
   await noStray(doc, 'the files');
 
+  // DOCTOR: the medication: the allergies (red), a drug added, stopped with its reason (to the history)
+  await doc.waitForSelector('dialog[open]', { state: 'detached' });
+  ok((await doc.textContent('.allergy')).includes('καμία γνωστή'), 'no allergies yet');
+  await doc.click('.allergy button:has-text("Αλλαγή")');
+  await doc.fill('.allergy input', 'Πενικιλίνη <i>x</i>');
+  await doc.click('.allergy button:has-text("Αποθήκευση")');
+  await doc.waitForSelector('.allergy.on');
+  ok((await doc.textContent('.allergy.on')).includes('Πενικιλίνη <i>x</i>'), 'the allergies: red, as text');
+  await doc.click('button:has-text("Νέα αγωγή")');
+  const mf = 'section.meds form';
+  await doc.fill(`${mf} input[placeholder="π.χ. Amoxil"]`, 'Amoxil');
+  await doc.fill(`${mf} input[placeholder="500 mg"]`, '500 mg');
+  await doc.fill(`${mf} input[placeholder^="1 κάψουλα"]`, '1x3');
+  await doc.click(`${mf} button:has-text("Καταχώριση")`);
+  await doc.waitForSelector('section.meds table td:has-text("Amoxil")');
+  ok((await doc.textContent('section.meds table')).includes('500 mg'), 'the drug: taking it');
+  ok((await doc.textContent('.allergy.on')).includes('Πενικιλίνη'), 'the allergies: still there after the reload');
+  await noStray(doc, 'the medication');
+  await shot(doc, 'meds');
+  await doc.click('section.meds button:has-text("Διακοπή")');
+  await doc.fill('dialog[open] input[placeholder^="π.χ. παρενέργεια"]', 'εξάνθημα');
+  await doc.click('dialog[open] button[type=submit]');
+  await doc.waitForSelector('section.meds details summary:has-text("Ιστορικό αγωγής (1)")');
+  ok((await doc.textContent('section.meds details')).includes('εξάνθημα'), 'stopped: in the history, with its reason');
+
   // ADMIN: the setup and the users; who looked
   const adm = await newPage(false);
   await login(adm, 'tst_adm', PW.tst_adm);
@@ -162,8 +187,8 @@ const errors = [];
   await adm.waitForFunction(() => [...document.querySelectorAll('main td input')].some((i) => i.value === 'tst_doc'));
   ok(true, 'the users');
   await adm.goto(`${BASE}/web/index.html#/client/${CLIENT}`);
-  await adm.waitForSelector('main details summary');
-  ok((await adm.textContent('main details summary')).startsWith('Ποιος είδε'), 'ADMIN: who looked');
+  await adm.waitForSelector('details.access summary');
+  ok((await adm.textContent('details.access summary')).startsWith('Ποιος είδε'), 'ADMIN: who looked');
 
   // a phone: the diary without a page scrolled sideways
   const ph = await newPage(true);

@@ -79,7 +79,7 @@ def test_installed(cur):
     cur.execute("select count(*) from user_objects where status <> 'VALID'")
     assert cur.fetchone()[0] == 0
     cur.execute("select count(*) from user_tables where table_name like 'RV\\_%' escape '\\'")
-    assert cur.fetchone()[0] == 13
+    assert cur.fetchone()[0] == 14
     cur.execute("select securefile from user_lobs where table_name = 'RV_FILE' and column_name = 'CONTENT'")
     assert cur.fetchone()[0] == 'YES'
     cur.execute("select name, value from rv_setting order by name")
@@ -270,6 +270,38 @@ def test_files(cur, setup):
     assert cur.fetchone() == ('H', 'λάθος πελάτης')
     err(cur, 'RV-133', proc, 'hide_file', f, 'ξανά')
     proc(cur, 'set_file_note', f, datetime.date(2020, 5, 2), 'νέα σημείωση')
+
+
+def test_medication(cur, setup):
+    today = datetime.date.today()
+    err(cur, 'RV-160', fn, 'add_med', int, -1, 'Depon', None, None, today)
+    err(cur, 'RV-161', fn, 'add_med', int, setup['c1'], ' ', '500 mg', None, today)
+    err(cur, 'RV-162', fn, 'add_med', int, setup['c1'], 'Depon', None, None, today, p_end_on=today - datetime.timedelta(1))
+    other = book(cur, setup, 'c2', at(MON, 10))
+    err(cur, 'RV-131', fn, 'add_med', int, setup['c1'], 'Depon', None, None, today, p_appt_id=other)
+    mine = book(cur, setup, 'c1', at(MON, 11))
+    cur.execute("begin dbms_session.set_identifier('maria'); end;")
+    try:
+        a = fn(cur, 'add_med', int, setup['c1'], ' Amoxil ', '500 mg', '1x3 για 7 ημέρες', today,
+               p_end_on=today + datetime.timedelta(6), p_appt_id=mine)
+        b = fn(cur, 'add_med', int, setup['c1'], 'Ponstan', '500 mg', 'όταν πονά', today - datetime.timedelta(30),
+               p_end_on=today - datetime.timedelta(20))
+        c = fn(cur, 'add_med', int, setup['c1'], 'Lipitor', '10 mg', '1 το βράδυ', None)
+        err(cur, 'RV-164', proc, 'stop_med', c, ' ')
+        err(cur, 'RV-162', proc, 'stop_med', c, 'λάθος', p_on=today - datetime.timedelta(1))
+        proc(cur, 'stop_med', c, 'μυαλγίες')
+        err(cur, 'RV-163', proc, 'stop_med', c, 'ξανά')
+        err(cur, 'RV-163', proc, 'stop_med', -1, 'καμία')
+        proc(cur, 'set_allergies', setup['c1'], ' Πενικιλίνη ')
+        err(cur, 'RV-160', proc, 'set_allergies', -1, 'x')
+    finally:
+        cur.execute("begin dbms_session.clear_identifier; end;")
+    cur.execute('select id, drug, state, created_by, stopped_by, stop_reason from rv_client_meds where client_id = :1 order by id',
+                [setup['c1']])
+    assert cur.fetchall() == [(a, 'Amoxil', 'A', 'maria', None, None), (b, 'Ponstan', 'E', 'maria', None, None),
+                              (c, 'Lipitor', 'S', 'maria', 'maria', 'μυαλγίες')]
+    cur.execute('select allergies from rv_client where id = :1', [setup['c1']])
+    assert cur.fetchone()[0] == 'Πενικιλίνη'
 
 
 def test_comments(cur, setup):

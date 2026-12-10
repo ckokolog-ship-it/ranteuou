@@ -8,6 +8,7 @@
 --   free times        free_slots (pipelined: select * from table(rv_core.free_slots(:res, :day, :service)))
 --   files             new_file (status U, empty content: the REST service writes it in pieces), file_ready (its
 --                     length and SHA-256 checked), hide_file (its reason), purge_uploads (those left half-way)
+--   medication        add_med (a drug, its dose, how, from .. until), stop_med (the day, why), set_allergies
 --   comments          add_comment (on a ready file), drop_comment (by its writer: kept, not shown)
 --   who looked        seen (RV_ACCESS: every card and file a user saw, got or added)
 
@@ -68,6 +69,13 @@ create or replace package rv_core as
   procedure set_file_note(p_id number, p_taken_on date, p_note varchar2);
   -- the uploads left half-way (status U, older than UPLOAD_HOURS, 24): deleted; how many
   function purge_uploads return number;
+
+  -- the medication of a client (RV-160: no client; RV-161: no drug; RV-162: until before from; RV-131: an
+  -- appointment of another); stopped (RV-163: none, or stopped already; RV-164: why; RV-162: before it started)
+  function add_med(p_client_id number, p_drug varchar2, p_dose varchar2, p_how varchar2, p_start_on date,
+                   p_end_on date default null, p_appt_id number default null, p_note varchar2 default null) return number;
+  procedure stop_med(p_id number, p_reason varchar2, p_on date default null);
+  procedure set_allergies(p_client_id number, p_allergies varchar2);
 
   -- a comment on a ready file (RV-151: empty or over 2000 characters); put aside by its writer only (RV-152)
   function add_comment(p_file_id number, p_body varchar2) return number;
@@ -562,6 +570,65 @@ create or replace package body rv_core as
      where status = 'U' and created_at < sysdate - to_number(setting('UPLOAD_HOURS', '24')) / 24;
     n := sql%rowcount;
     return n;
+  end;
+
+  function add_med(p_client_id number, p_drug varchar2, p_dose varchar2, p_how varchar2, p_start_on date,
+                   p_end_on date default null, p_appt_id number default null, p_note varchar2 default null) return number is
+    n number;
+    v number;
+    s date := trunc(nvl(p_start_on, sysdate));
+  begin
+    select count(*) into n from rv_client where id = p_client_id;
+    if n = 0 then
+      fail(60, 'δεν υπάρχει πελάτης ' || p_client_id);
+    end if;
+    if trim(p_drug) is null then
+      fail(61, 'η αγωγή θέλει φάρμακο');
+    end if;
+    if p_end_on is not null and trunc(p_end_on) < s then
+      fail(62, 'το «έως» είναι πριν από το «από»');
+    end if;
+    if p_appt_id is not null then
+      select count(*) into n from rv_appt where id = p_appt_id and client_id = p_client_id;
+      if n = 0 then
+        fail(31, 'το ραντεβού ' || p_appt_id || ' δεν είναι αυτού του πελάτη');
+      end if;
+    end if;
+    insert into rv_med (client_id, appt_id, drug, dose, how, start_on, end_on, note, created_by)
+    values (p_client_id, p_appt_id, substr(trim(p_drug), 1, 200), substr(trim(p_dose), 1, 100),
+            substr(trim(p_how), 1, 300), s, trunc(p_end_on), substr(p_note, 1, 1000), who)
+    returning id into v;
+    return v;
+  end;
+
+  procedure stop_med(p_id number, p_reason varchar2, p_on date default null) is
+    r rv_med%rowtype;
+    d date := trunc(nvl(p_on, sysdate));
+  begin
+    begin
+      select * into r from rv_med where id = p_id for update;
+    exception
+      when no_data_found then fail(63, 'δεν υπάρχει αγωγή ' || p_id);
+    end;
+    if r.stopped_on is not null then
+      fail(63, 'η αγωγή ' || r.drug || ' έχει ήδη διακοπεί');
+    end if;
+    if trim(p_reason) is null then
+      fail(64, 'η διακοπή μιας αγωγής θέλει λόγο');
+    end if;
+    if d < r.start_on then
+      fail(62, 'η διακοπή είναι πριν από την αρχή της αγωγής');
+    end if;
+    update rv_med set stopped_on = d, stop_reason = substr(trim(p_reason), 1, 300), stopped_by = who where id = p_id;
+  end;
+
+  procedure set_allergies(p_client_id number, p_allergies varchar2) is
+  begin
+    update rv_client set allergies = substr(trim(p_allergies), 1, 500), changed_at = sysdate, changed_by = who
+     where id = p_client_id;
+    if sql%rowcount = 0 then
+      fail(60, 'δεν υπάρχει πελάτης ' || p_client_id);
+    end if;
   end;
 
   function add_comment(p_file_id number, p_body varchar2) return number is
