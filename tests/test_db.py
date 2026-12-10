@@ -280,7 +280,7 @@ def test_the_demo_files(cur):
     if not rows:
         pytest.skip('installed without demo')
     names = [r[0] for r in rows]
-    assert len(names) == len(set(names)) and len(rows) >= 7
+    assert len(names) == len(set(names)) and len(rows) >= 9
     assert {r[1] for r in rows} == {'XRAY', 'US', 'PDF'}
     for name, kind, mime, n, sha, content, thumb, status in rows:
         data = content.read()
@@ -290,7 +290,7 @@ def test_the_demo_files(cur):
         if mime.startswith('image/') and name.endswith('-lab.jpg'):
             assert thumb is not None and thumb.read()[:2] == b'\xff\xd8', name
     cur.execute("select count(*) from rv_med m join rv_client c on c.id = m.client_id where m.drug like '%(demo)'")
-    assert cur.fetchone()[0] == 4
+    assert cur.fetchone()[0] == 5
 
 
 def test_medication(cur, setup):

@@ -50,7 +50,7 @@ def jpeg(img, q=82):
     return b.getvalue()
 
 
-def chest():
+def chest(finding=False):
     w, h = 1000, 1100
     img = Image.new('L', (w, h), 18)
     d = ImageDraw.Draw(img)
@@ -67,6 +67,9 @@ def chest():
     d.line((530, 230, 750, 190), fill=200, width=26)
     d.ellipse((60, 140, 210, 300), fill=160)                               # the shoulders
     d.ellipse((790, 140, 940, 300), fill=160)
+    if finding:                                                            # a shadow low in the right lung (made up)
+        d.ellipse((230, 640, 420, 860), fill=88)
+        d.ellipse((270, 690, 390, 820), fill=105)
     return label(film(img), 'R', 'ΘΩΡΑΚΑΣ F  ·  (lab) DEMO')
 
 
@@ -193,13 +196,24 @@ def files():
         ('Κρεατινίνη', '0.9 mg/dL', '0.7 – 1.3', False), ('SGOT', '24 U/L', '< 40', False),
         ('SGPT', '31 U/L', '< 41', False), ('TSH', '2.1 μIU/mL', '0.4 – 4.0', False)],
         ['Ασθενής: Παπαδόπουλος (lab) Γιώργος', 'Σχόλιο: ήπια υπερχοληστερολαιμία, επανέλεγχος σε 3 μήνες.'])
+    blood_old = report('Αιματολογικές – βιοχημικές εξετάσεις', [
+        ('Αιμοσφαιρίνη', '13.2 g/dL', '13.5 – 17.5', True), ('Λευκά', '13.900 /μL', '4.000 – 10.500', True),
+        ('Αιμοπετάλια', '310.000 /μL', '150.000 – 450.000', False), ('Σάκχαρο', '104 mg/dL', '70 – 100', True),
+        ('Χοληστερίνη ολική', '268 mg/dL', '< 200', True), ('HDL', '41 mg/dL', '> 40', False),
+        ('LDL', '182 mg/dL', '< 130', True), ('Τριγλυκερίδια', '221 mg/dL', '< 150', True),
+        ('Κρεατινίνη', '1.0 mg/dL', '0.7 – 1.3', False), ('CRP', '48 mg/L', '< 5', True),
+        ('SGOT', '29 U/L', '< 40', False), ('TSH', '1.8 μIU/mL', '0.4 – 4.0', False)],
+        ['Ασθενής: Παπαδόπουλος (lab) Γιώργος', 'Σχόλιο: λευκοκυττάρωση, αυξημένη CRP: λοίμωξη;'])
     xray_report = report('Ακτινολογική έκθεση: γόνατο αριστερό F/P', [],
         ['Ασθενής: Γεωργίου (lab) Ελένη', '',
          'Δεν παρατηρούνται κατάγματα.', 'Ελαφρά στένωση του έσω διαμερίσματος.', 'Μικρά οστεόφυτα στο έσω κόνδυλο.',
          '', 'Συμπέρασμα: αρχόμενη οστεοαρθρίτιδα (δείγμα, όχι πραγματική έκθεση).'])
     video, still = ultrasound()
     c, k, hnd = jpeg(chest()), jpeg(knee()), jpeg(hand())
+    c_old = jpeg(chest(True))
     return [
+        ('01018000008', 'XRAY', 'thorakas-F-pernysi-lab.jpg', 'image/jpeg', 380, 'θώρακας F, με πυρετό (demo)', c_old, thumb(c_old), False),
+        ('01018000008', 'PDF', 'exetaseis-aimatos-pernysi-lab.pdf', 'application/pdf', 381, 'αιματολογικές με πυρετό (demo)', blood_old, None, False),
         ('01018000008', 'XRAY', 'thorakas-F-lab.jpg', 'image/jpeg', 13, 'θώρακας F (demo)', c, thumb(c), True),
         ('01018000008', 'PDF', 'exetaseis-aimatos-2-lab.pdf', 'application/pdf', 13, 'λιπιδαιμικό (demo)', blood, None, True),
         ('15058500008', 'US', 'yperixos-koilias-lab.mp4', 'video/mp4', 20, 'υπέρηχος κοιλίας (demo)', video, None, False),
@@ -266,6 +280,7 @@ declare
   c number;
   n number;
   m number;
+  fid number;
 begin
   select max(id) into c from rv_client where amka = '01018000008';
   select count(*) into n from rv_med where client_id = c;
@@ -273,6 +288,9 @@ begin
   rv_core.set_allergies(c, 'Πενικιλίνη (demo)');
   m := rv_core.add_med(c, 'Atorvastatin (demo)', '10 mg', '1 δισκίο το βράδυ', trunc(sysdate) - 13, null,
                        null, 'για τη χοληστερίνη, επανέλεγχος σε 3 μήνες');
+  m := rv_core.add_med(c, 'Amoxicillin/Clavulanate (demo)', '875/125 mg', '1 x 2 για 10 ημέρες', trunc(sysdate) - 380,
+                       trunc(sysdate) - 371, null, 'για την πνευμονία (πριν μάθουμε την αλλεργία)');
+  rv_core.stop_med(m, 'εξάνθημα: αλλεργία στην πενικιλίνη', trunc(sysdate) - 378);
   m := rv_core.add_med(c, 'Paracetamol (demo)', '500 mg', 'έως 3 φορές τη μέρα, όταν πονά', trunc(sysdate) - 40,
                        trunc(sysdate) - 33);
   select max(id) into c from rv_client where amka = '22079000000';
@@ -281,9 +299,14 @@ begin
   m := rv_core.add_med(c, 'Ibuprofen (demo)', '400 mg', '1 x 2 μετά το φαγητό', trunc(sysdate) - 40, null);
   rv_core.stop_med(m, 'γαστρικές ενοχλήσεις', trunc(sysdate) - 35);
   -- a comment on an exam
-  select max(f.id) into m from rv_file f where f.file_name = 'thorakas-F-lab.jpg';
-  if m is not null then
-    m := rv_core.add_comment(m, 'Χωρίς ενεργό πνευμονική βλάβη. Καρδιά φυσιολογικού μεγέθους. (demo)');
+  select max(f.id) into fid from rv_file f where f.file_name = 'thorakas-F-lab.jpg' and f.status = 'R';
+  if fid is not null then
+    m := rv_core.add_comment(fid, 'Χωρίς ενεργό πνευμονική βλάβη. Καρδιά φυσιολογικού μεγέθους. (demo)');
+    m := rv_core.add_comment(fid, 'Σε σύγκριση με την περσινή: η διήθηση δεξιά κάτω υποχώρησε πλήρως. (demo)');
+  end if;
+  select max(f.id) into fid from rv_file f where f.file_name = 'thorakas-F-pernysi-lab.jpg' and f.status = 'R';
+  if fid is not null then
+    m := rv_core.add_comment(fid, 'Διήθηση στη δεξιά κάτω πνευμονική ζώνη: πνευμονία; Αντιβίωση, επανέλεγχος. (demo)');
   end if;
   commit;
 end;
