@@ -3,7 +3,7 @@
 // service (SVC) working Mondays 9:00-14:00, and a client (CLIENT, phone PHONE) whose name carries XSS.
 const { chromium } = require('playwright');
 
-const { BASE, DAY, RES, RES_NAME, SVC, CLIENT, PHONE, SHOTS } = process.env;
+const { BASE, DAY, RES, RES_NAME, SVC, CLIENT, CLIENT2, PHONE, SHOTS } = process.env;
 const PW = JSON.parse(process.env.PWS);
 let failed = 0;
 function ok(cond, what) {
@@ -158,12 +158,25 @@ const errors = [];
   await doc.waitForSelector('.pane .frame img');
   await doc.waitForSelector('.pane .frame iframe');
   await doc.$eval('input[aria-label="Ζουμ"]', (z) => { z.value = '300'; z.dispatchEvent(new Event('input')); });
-  ok(await doc.$eval('.frame img', (i) => i.style.width === '300%'), 'the zoom');
+  ok(await doc.$eval('.frame.zoomable', (f) => f.querySelector('.imgwrap').offsetWidth >= f.clientWidth * 2.9), 'the zoom');
   await noStray(doc, 'the comparison');
   await shot(doc, 'compare');
   await doc.click('.pane:has(img) .phead button');
   await doc.waitForFunction(() => document.querySelectorAll('.panes .pane').length === 1);
   ok(true, 'one taken out');
+
+  // DOCTOR: the differences of two X-rays (the newer with a white box): found, marked on both, zoomed on
+  await doc.goto(`${BASE}/web/index.html#/compare/${CLIENT2}`);
+  await doc.waitForFunction(() => { const b = [...document.querySelectorAll('button')].find((x) => x.textContent.includes('Διαφορές')); return b && !b.hidden && !b.disabled; });
+  await doc.click('button:has-text("Διαφορές")');
+  await doc.waitForSelector('.found:not([hidden])');
+  const marks = await doc.$$eval('.pane .mark', (ms) => ms.map((m) => ['left', 'top', 'width', 'height'].map((k) => parseFloat(m.style[k]) / 100)));
+  ok(marks.length === 2, 'one difference, on both (' + marks.length + ')');
+  const [mx, my, mw, mh] = marks[0] || [0, 0, 0, 0];
+  ok(mx <= 0.6 && mx + mw >= 0.75 && my <= 0.2 && my + mh >= 0.4 && mw < 0.4, 'the difference: where the box is (' + marks[0] + ')');
+  ok(Number(await doc.$eval('input[aria-label="Ζουμ"]', (z) => z.value)) > 100, 'zoomed on it');
+  ok(!!(await doc.$('.pane canvas.heat')), 'the map of the differences');
+  await shot(doc, 'compare-diff');
   await doc.goto(`${BASE}/web/index.html#/client/${CLIENT}`);
   await doc.waitForSelector('.drop');
 

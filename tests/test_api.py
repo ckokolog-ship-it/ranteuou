@@ -349,9 +349,13 @@ def test_files(env, tok, place):
     assert len(gets) == 1                                         # (once: not for each part of the video)
 
 
-def png(w, h):
-    """a PNG of w x h (a gradient), without a library"""
-    raw = b''.join(b'\0' + b''.join(bytes((x * 255 // w, y * 255 // h, 128)) for x in range(w)) for y in range(h))
+def png(w, h, spot=None):
+    """a PNG of w x h (a gradient), without a library; spot (x0, y0, x1, y1, as parts 0..1): a white box there"""
+    def px(x, y):
+        if spot and spot[0] * w <= x < spot[2] * w and spot[1] * h <= y < spot[3] * h:
+            return b'\xff\xff\xff'
+        return bytes((x * 255 // w, y * 255 // h, 128))
+    raw = b''.join(b'\0' + b''.join(px(x, y) for x in range(w)) for y in range(h))
 
     def chunk(t, d):
         return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
