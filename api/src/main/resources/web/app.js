@@ -783,6 +783,7 @@ async function comparePage(params, live, id) {
 
   // -- the exams side by side: the images in a frame each, zoomed (and moved) together
   let syncing = false;
+  let marks = null;                                   // the differences found: {older, newer, regions, shift}
   const frames = () => [...panes.querySelectorAll('.frame.zoomable')];
   const follow = (src) => {
     if (!together.checked || syncing) return;
@@ -796,16 +797,90 @@ async function comparePage(params, live, id) {
     }
     requestAnimationFrame(() => { syncing = false; });
   };
-  const applyZoom = () => {
-    zoomTxt.textContent = zoom.value + '%';
-    // (100%: all of it in the frame; more: wider than the frame, moved with the scrollbars, the others following)
+  // (100%: all of it in the frame; more: wider than the frame, moved with the scrollbars, the others following)
+  const sizeWraps = () => {
     for (const f of frames()) {
-      const i = f.querySelector('img');
+      const w = f.querySelector('.imgwrap');
+      const i = w && w.querySelector('img');
+      if (!i || !i.naturalWidth) continue;
+      const ratio = i.naturalWidth / i.naturalHeight;
+      const px = zoom.value === '100' ? Math.min(f.clientWidth, f.clientHeight * ratio) : f.clientWidth * zoom.value / 100;
       f.classList.toggle('fit', zoom.value === '100');
-      if (i) i.style.setProperty('width', zoom.value === '100' ? null : zoom.value + '%');
+      w.style.setProperty('width', Math.max(1, Math.floor(px)) + 'px');
     }
   };
+  const applyZoom = () => { zoomTxt.textContent = zoom.value + '%'; sizeWraps(); };
   zoom.addEventListener('input', applyZoom);
+  new ResizeObserver(() => sizeWraps()).observe(panes);
+
+  // -- the differences of two images (the oldest and the newest chosen): drawn on both, each a number; one chosen:
+  // both zoomed on it. A help to the eye, not a diagnosis: the two must be of the same view (e.g. chest F)
+  const diffBtn = el('button', { type: 'button', class: 'primary' }, '🔍 Διαφορές');
+  const heatBox = el('input', { type: 'checkbox', checked: true });
+  const heatLbl = el('label', { class: 'inline', hidden: true }, heatBox, ' χάρτης');
+  const found = el('div', { class: 'buttons found', hidden: true });
+  let wantImages = 0;                                 // (the images chosen: the button waits for all of them)
+  const imagesReady = () => [...panes.querySelectorAll('.frame.zoomable img')].filter((i) => i.complete && i.naturalWidth).length;
+  const markOf = (f) => f.closest('.pane').dataset.file;
+  const drawMarks = () => {
+    panes.querySelectorAll('.mark, canvas.heat').forEach((m) => m.remove());
+    if (!marks) return;
+    for (const f of frames()) {
+      const id = Number(markOf(f));
+      const side = id === marks.older ? 0 : id === marks.newer ? 1 : -1;
+      if (side < 0) continue;
+      const wrap = f.querySelector('.imgwrap');
+      marks.regions.forEach((r, n) => {
+        const x = r.x + (side ? marks.dx : 0);
+        const y = r.y + (side ? marks.dy : 0);
+        wrap.append(el('div', { class: 'mark', title: `Διαφορά ${n + 1}`, style: {
+          left: (x * 100) + '%', top: (y * 100) + '%', width: (r.w * 100) + '%', height: (r.h * 100) + '%' } },
+        el('span', {}, String(n + 1))));
+      });
+      if (side === 1 && heatBox.checked) {
+        const cv = marks.heat;
+        const c2 = el('canvas', { class: 'heat', width: cv.width, height: cv.height });
+        c2.getContext('2d').drawImage(cv, 0, 0);
+        wrap.append(c2);
+      }
+    }
+  };
+  heatBox.addEventListener('change', drawMarks);
+  const focusOn = (r) => {
+    const big = Math.max(r.w, r.h);
+    zoom.value = String(Math.min(400, Math.max(150, Math.round(35 / big / 25) * 25)));
+    applyZoom();
+    syncing = true;
+    for (const f of frames()) {
+      const side = Number(markOf(f)) === marks.newer ? 1 : 0;
+      const w = f.querySelector('.imgwrap');
+      const cx = (r.x + r.w / 2 + (side ? marks.dx : 0)) * w.offsetWidth;
+      const cy = (r.y + r.h / 2 + (side ? marks.dy : 0)) * w.offsetHeight;
+      f.scrollLeft = cx - f.clientWidth / 2;
+      f.scrollTop = cy - f.clientHeight / 2;
+    }
+    requestAnimationFrame(() => { syncing = false; });
+  };
+  diffBtn.addEventListener('click', () => {
+    const imgs = [...panes.querySelectorAll('.frame.zoomable img')];
+    if (imgs.length < 2 || imgs.some((i) => !i.complete || !i.naturalWidth)) { toast('Περίμενε να φορτώσουν οι εικόνες', true); return; }
+    const a = imgs[0];
+    const b = imgs[imgs.length - 1];                  // (the panes: the oldest first)
+    const d = imageDiff(a, b);
+    marks = { older: Number(markOf(a)), newer: Number(markOf(b)), ...d };
+    heatLbl.hidden = false;
+    found.hidden = false;
+    const n = d.regions.length;
+    found.replaceChildren(el('span', { class: 'muted' }, n === 0 ? 'Δεν βρέθηκε αισθητή διαφορά.'
+      : n === 1 ? 'Βρέθηκε 1 περιοχή με διαφορά. Εστίαση: ' : `Βρέθηκαν ${n} περιοχές με διαφορά (η μεγαλύτερη πρώτη). Εστίαση: `),
+    ...d.regions.map((r, n) => el('button', { type: 'button', class: 'num', onclick: () => focusOn(r) }, String(n + 1))),
+    d.regions.length ? el('button', { type: 'button', onclick: () => { zoom.value = '100'; applyZoom(); } }, 'Όλη η εικόνα') : null,
+    el('button', { type: 'button', onclick: () => { marks = null; drawMarks(); found.hidden = true; heatLbl.hidden = true; } }, 'Καθαρισμός'),
+    el('span', { class: 'muted small' }, ' Βοήθημα για το μάτι, όχι διάγνωση. Οι δύο εικόνες πρέπει να είναι της ίδιας λήψης (π.χ. θώρακας F).'));
+    drawMarks();
+    if (d.regions.length) focusOn(d.regions[0]);
+  });
+
   const pane = (x, k, list) => {
     const frame = el('div', { class: 'frame' }, el('span', { class: 'muted' }, 'Φόρτωση…'));
     frame.addEventListener('scroll', () => follow(frame));
@@ -820,14 +895,18 @@ async function comparePage(params, live, id) {
     ticket(x).then((t) => {
       const m = x.mime || '';
       let view;
-      if (/^image\/(png|jpeg|gif|webp|bmp)$/.test(m)) { view = el('img', { src: t.url, alt: x.file_name }); frame.classList.add('zoomable'); }
-      else if (/^video\//.test(m)) view = el('video', { src: t.url, controls: true, preload: 'metadata', muted: true });
+      if (/^image\/(png|jpeg|gif|webp|bmp)$/.test(m)) {
+        const img = el('img', { src: t.url, alt: x.file_name });
+        img.addEventListener('load', () => { sizeWraps(); drawMarks(); diffBtn.disabled = imagesReady() < Math.max(2, wantImages); });
+        view = el('div', { class: 'imgwrap' }, img);
+        frame.classList.add('zoomable');
+      } else if (/^video\//.test(m)) view = el('video', { src: t.url, controls: true, preload: 'metadata', muted: true });
       else if (m === 'application/pdf') view = el('iframe', { src: t.url, title: x.file_name });
       else view = el('p', {}, el('a', { href: t.url, download: x.file_name }, 'Λήψη του αρχείου'), ' (δεν ανοίγει στη σελίδα)');
       frame.replaceChildren(view);
       applyZoom();
     }).catch((e) => frame.replaceChildren(el('p', { class: 'neg' }, e.message)));
-    return el('article', { class: 'pane panel' },
+    return el('article', { class: 'pane panel', 'data-file': x.id },
       el('div', { class: 'phead' }, el('b', {}, day(dayOf(x))),
         el('span', { class: 'tag' }, k === list.length - 1 && list.length > 1 ? 'τρέχουσα' : k === 0 && list.length > 1 ? 'παλαιότερη' : KIND[x.kind] || x.kind),
         k > 0 ? el('span', { class: 'muted' }, `+${days} ημ.`) : null,
@@ -849,6 +928,10 @@ async function comparePage(params, live, id) {
     remember();
     const list = chosen.map((n) => files.find((x) => x.id === n)).sort(byDay);
     play.hidden = list.filter((x) => /^video\//.test(x.mime || '')).length < 2;
+    wantImages = list.filter((x) => /^image\/(png|jpeg|gif|webp|bmp)$/.test(x.mime || '')).length;
+    diffBtn.hidden = wantImages < 2;
+    diffBtn.disabled = true;
+    if (marks && !(chosen.includes(marks.older) && chosen.includes(marks.newer))) { marks = null; found.hidden = true; heatLbl.hidden = true; }
     panes.className = 'panes n' + Math.min(list.length, 4);
     panes.replaceChildren(...(list.length ? list.map((x, k) => pane(x, k, list))
       : [el('p', { class: 'muted' }, 'Διάλεξε εξετάσεις από τη λίστα (συνήθως δύο: την τρέχουσα και την προηγούμενη).')]));
@@ -861,12 +944,170 @@ async function comparePage(params, live, id) {
       el('details', { open: chosen.length < 2 }, el('summary', {}, 'Εξετάσεις'), fileBox),
       el('div', { class: 'row' },
         el('button', { type: 'button', onclick: () => { chosen = latestPair(); drawChoice(); drawPanes(); } }, 'Τρέχουσα με την προηγούμενη'),
+        diffBtn, heatLbl,
         el('label', { class: 'inline' }, 'Ζουμ ', zoom, zoomTxt),
         el('label', { class: 'inline' }, together, ' μαζί'),
-        play)),
+        play),
+      found),
     panes);
   drawChoice();
   drawPanes();
+}
+
+// the differences of two images, by their pixels (in the page: nothing leaves it): both made grey and small
+// (S px wide), blurred, their brightness matched, the newer moved (up to 4%) to fit the older best; then where they
+// differ more than the noise: the regions (each a box, its part of the image 0..1), the biggest first, and a map
+function imageDiff(older, newer) {
+  const S = 256;
+  const W = S;
+  const H = Math.max(16, Math.round(S * older.naturalHeight / older.naturalWidth));
+  const grey = (img) => {
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const g = cv.getContext('2d', { willReadFrequently: true });
+    g.drawImage(img, 0, 0, W, H);
+    const px = g.getImageData(0, 0, W, H).data;
+    const out = new Float32Array(W * H);
+    for (let i = 0; i < out.length; i++) out[i] = 0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2];
+    return out;
+  };
+  const blur = (a, r) => {                            // (a box blur, both ways, twice: near a Gaussian)
+    let src = a;
+    for (let pass = 0; pass < 2; pass++) {
+      const t = new Float32Array(W * H);
+      const o = new Float32Array(W * H);
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          let s = 0; let n = 0;
+          for (let k = -r; k <= r; k++) { const xx = x + k; if (xx >= 0 && xx < W) { s += src[y * W + xx]; n++; } }
+          t[y * W + x] = s / n;
+        }
+      }
+      for (let y = 0; y < H; y++) {
+        for (let x = 0; x < W; x++) {
+          let s = 0; let n = 0;
+          for (let k = -r; k <= r; k++) { const yy = y + k; if (yy >= 0 && yy < H) { s += t[yy * W + x]; n++; } }
+          o[y * W + x] = s / n;
+        }
+      }
+      src = o;
+    }
+    return src;
+  };
+  const stats = (a) => {
+    let m = 0;
+    for (const v of a) m += v;
+    m /= a.length;
+    let q = 0;
+    for (const v of a) q += (v - m) * (v - m);
+    return [m, Math.sqrt(q / a.length) || 1];
+  };
+  const A = blur(grey(older), 2);
+  const B0 = blur(grey(newer), 2);
+  // the shift of the newer that fits best, by their edges (the same whatever the brightness of each); each pixel
+  // counts at most 0.5 (a real change, big, does not pull the fit to itself); no shift unless clearly better
+  const edges = (a) => {
+    const e = new Float32Array(W * H);
+    for (let y = 1; y < H - 1; y++) {
+      for (let x = 1; x < W - 1; x++) {
+        const i = y * W + x;
+        e[i] = Math.hypot(a[i + 1] - a[i - 1], a[i + W] - a[i - W]);
+      }
+    }
+    const top = Float32Array.from(e).sort()[Math.floor(e.length * 0.95)] || 1;
+    return e.map((v) => Math.min(1, v / top));
+  };
+  const EA = edges(A);
+  const EB = edges(B0);
+  const M = Math.round(W * 0.04);
+  const cost = (sx, sy) => {
+    let s = 0;
+    for (let y = M; y < H - M; y += 2) for (let x = M; x < W - M; x += 2) s += Math.min(0.5, Math.abs(EA[y * W + x] - EB[(y + sy) * W + x + sx]));
+    return s;
+  };
+  const still = cost(0, 0);
+  let best = still * 0.97; let dx = 0; let dy = 0;
+  for (let sy = -M; sy <= M; sy++) {
+    for (let sx = -M; sx <= M; sx++) {
+      if (!sx && !sy) continue;
+      const c0 = cost(sx, sy);
+      if (c0 < best) { best = c0; dx = sx; dy = sy; }
+    }
+  }
+  // the brightness of the newer fitted to the older (a line: gain, offset), again and again without the pixels that
+  // differ most: what changed does not change the fit
+  const at = (x, y) => { const xx = x + dx; const yy = y + dy; return xx >= 0 && xx < W && yy >= 0 && yy < H ? B0[yy * W + xx] : NaN; };
+  let gain = 1; let off = 0;
+  for (let round = 0; round < 4; round++) {
+    let n = 0; let sb = 0; let sa = 0; let sbb = 0; let sab = 0;
+    const lim = round ? 25 : Infinity;
+    for (let y = 0; y < H; y += 2) {
+      for (let x = 0; x < W; x += 2) {
+        const b = at(x, y);
+        if (Number.isNaN(b)) continue;
+        const a = A[y * W + x];
+        if (Math.abs(a - (gain * b + off)) > lim) continue;
+        n++; sb += b; sa += a; sbb += b * b; sab += a * b;
+      }
+    }
+    const v = n * sbb - sb * sb;
+    if (n < 16 || v <= 0) break;
+    gain = (n * sab - sa * sb) / v;
+    off = (sa - gain * sb) / n;
+  }
+  const D0 = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const b = at(x, y);
+      D0[y * W + x] = Number.isNaN(b) ? 0 : Math.abs(A[y * W + x] - (gain * b + off));
+    }
+  }
+  const D = blur(D0, 3);
+  const [md, sd] = stats(D);
+  const T = Math.max(md + 2.5 * sd, 12);
+  // the regions: what is over T, joined (4 neighbours); the small ones (noise) left out
+  const seen = new Uint8Array(W * H);
+  const regions = [];
+  const minArea = Math.max(12, W * H * 0.002);
+  for (let i = 0; i < W * H; i++) {
+    if (seen[i] || D[i] < T) continue;
+    const stack = [i];
+    seen[i] = 1;
+    let x0 = W; let y0 = H; let x1 = 0; let y1 = 0; let area = 0; let score = 0;
+    while (stack.length) {
+      const j = stack.pop();
+      const x = j % W; const y = (j - x) / W;
+      area++; score += D[j] - T;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (const k of [j - 1, j + 1, j - W, j + W]) {
+        if (k < 0 || k >= W * H || seen[k] || D[k] < T) continue;
+        if ((k === j - 1 && x === 0) || (k === j + 1 && x === W - 1)) continue;
+        seen[k] = 1;
+        stack.push(k);
+      }
+    }
+    if (area < minArea) continue;
+    const pad = 4;
+    x0 = Math.max(0, x0 - pad); y0 = Math.max(0, y0 - pad); x1 = Math.min(W - 1, x1 + pad); y1 = Math.min(H - 1, y1 + pad);
+    regions.push({ x: x0 / W, y: y0 / H, w: (x1 - x0 + 1) / W, h: (y1 - y0 + 1) / H, score });
+  }
+  regions.sort((a, b) => b.score - a.score);
+  // the map: red where they differ, stronger where more (on the newer: moved back by the shift)
+  const heat = document.createElement('canvas');
+  heat.width = W; heat.height = H;
+  const hg = heat.getContext('2d');
+  const im = hg.createImageData(W, H);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const xx = x - dx; const yy = y - dy;
+      const v = xx >= 0 && xx < W && yy >= 0 && yy < H ? D[yy * W + xx] : 0;
+      const a = Math.max(0, Math.min(1, (v - T * 0.6) / (T * 1.4)));
+      const o = (y * W + x) * 4;
+      im.data[o] = 255; im.data[o + 1] = 40; im.data[o + 2] = 40; im.data[o + 3] = Math.round(a * 150);
+    }
+  }
+  hg.putImageData(im, 0, 0);
+  return { regions: regions.slice(0, 6), dx: dx / W, dy: dy / H, heat };
 }
 
 // -- the setup (an admin): doctors and rooms with their hours, services, days off, settings ------------------
