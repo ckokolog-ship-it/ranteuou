@@ -147,6 +147,26 @@ const errors = [];
   await doc.keyboard.press('Escape');
   await noStray(doc, 'the files');
 
+  // DOCTOR: the comparison: from the gallery; the kinds chosen, the exams chosen side by side, zoomed together
+  await doc.click('button.compare');
+  await doc.waitForSelector('.panes .pane');
+  ok(doc.url().includes('#/compare/'), 'the comparison: its page');
+  await doc.click('.panel .buttons button:has-text("Ακτινογραφία")');
+  await doc.click('.picks label:has-text("ακτινογραφία.png") input');
+  await doc.waitForFunction(() => document.querySelectorAll('.panes .pane').length === 2);
+  ok(/ids=\d+,\d+/.test(doc.url()), 'two exams, in the link (' + doc.url().split('?')[1] + ')');
+  await doc.waitForSelector('.pane .frame img');
+  await doc.waitForSelector('.pane .frame iframe');
+  await doc.$eval('input[aria-label="Ζουμ"]', (z) => { z.value = '300'; z.dispatchEvent(new Event('input')); });
+  ok(await doc.$eval('.frame img', (i) => i.style.width === '300%'), 'the zoom');
+  await noStray(doc, 'the comparison');
+  await shot(doc, 'compare');
+  await doc.click('.pane:has(img) .phead button');
+  await doc.waitForFunction(() => document.querySelectorAll('.panes .pane').length === 1);
+  ok(true, 'one taken out');
+  await doc.goto(`${BASE}/web/index.html#/client/${CLIENT}`);
+  await doc.waitForSelector('.drop');
+
   // DOCTOR: the medication: the allergies (red), a drug added, stopped with its reason (to the history)
   await doc.waitForSelector('dialog[open]', { state: 'detached' });
   ok((await doc.textContent('.allergy')).includes('καμία γνωστή'), 'no allergies yet');

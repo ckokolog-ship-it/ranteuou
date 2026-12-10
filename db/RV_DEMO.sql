@@ -1,6 +1,7 @@
 -- RV_DEMO.sql -- demo rows of the lab (INSTALL.sql demo), once (a second run: nothing more): a doctor and a room
 -- of ultrasounds, four services, their hours, six clients "(lab)" with made-up AMKA (their check digit right, their
--- numbers no one's), appointments next week, one visit of last week done, and a small PDF of an exam.
+-- numbers no one's), appointments next week, one visit of last week done, and a small PDF of an exam; then
+-- RV_DEMO_FILES.sql: X-rays, an ultrasound video, PDF reports, medication and allergies.
 -- No real person, no real number.
 declare
   n number;
@@ -88,3 +89,7 @@ begin
   dbms_output.put_line('   demo: 2 resources, 4 services, 6 clients, 7 appointments, 1 file');
 end;
 /
+
+-- the files of the demo (X-rays, an ultrasound video, PDF reports) and its medication: each once, also where the
+-- demo rows were there before them
+@@RV_DEMO_FILES.sql

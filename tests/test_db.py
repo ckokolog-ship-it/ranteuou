@@ -272,6 +272,27 @@ def test_files(cur, setup):
     proc(cur, 'set_file_note', f, datetime.date(2020, 5, 2), 'νέα σημείωση')
 
 
+def test_the_demo_files(cur):
+    """INSTALL.sql demo: its files whole (their SHA-256), the images with a preview; each once"""
+    cur.execute("""select f.file_name, f.kind, f.mime, f.bytes, f.sha256, f.content, f.thumb, f.status from rv_file f
+                   join rv_client c on c.id = f.client_id where c.last_name like '%(lab)' and f.note like '%(demo)'""")
+    rows = cur.fetchall()
+    if not rows:
+        pytest.skip('installed without demo')
+    names = [r[0] for r in rows]
+    assert len(names) == len(set(names)) and len(rows) >= 9
+    assert {r[1] for r in rows} == {'XRAY', 'US', 'PDF'}
+    for name, kind, mime, n, sha, content, thumb, status in rows:
+        data = content.read()
+        assert status == 'R' and len(data) == n and hashlib.sha256(data).hexdigest() == sha, name
+        assert {'image/jpeg': data[:2] == b'\xff\xd8', 'application/pdf': data[:4] == b'%PDF',
+                'video/mp4': data[4:8] == b'ftyp'}[mime], name
+        if mime.startswith('image/') and name.endswith('-lab.jpg'):
+            assert thumb is not None and thumb.read()[:2] == b'\xff\xd8', name
+    cur.execute("select count(*) from rv_med m join rv_client c on c.id = m.client_id where m.drug like '%(demo)'")
+    assert cur.fetchone()[0] == 5
+
+
 def test_medication(cur, setup):
     today = datetime.date.today()
     err(cur, 'RV-160', fn, 'add_med', int, -1, 'Depon', None, None, today)

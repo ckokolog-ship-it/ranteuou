@@ -634,8 +634,17 @@ function filesPart(c, L, params) {
     }).catch(fail);
   }
   if (params.get('appt')) setTimeout(() => form.scrollIntoView({ block: 'center' }), 0);
+  const compare = c.files.filter((x) => x.status === 'R').length > 1 ? el('button', { type: 'button', class: 'compare',
+    onclick: () => { location.hash = `#/compare/${c.id}` + (only ? '?kinds=' + only : ''); } }, '⇆ Σύγκριση εξετάσεων') : null;
   return el('section', {}, el('h2', {}, `Αρχεία (${c.files.length}): ακτινογραφίες, υπέρηχοι, εξετάσεις`),
-    form, chips, grid);
+    form, el('div', { class: 'row between' }, chips || el('span'), compare), grid);
+}
+
+// the exam before this one, of its kind (the files: the newest first)
+const dayOf = (x) => String(x.taken_on || x.created_at).slice(0, 10);
+const byDay = (a, b) => (dayOf(a) < dayOf(b) ? -1 : dayOf(a) > dayOf(b) ? 1 : a.id - b.id);
+function previousOf(files, x) {
+  return files.filter((y) => y.kind === x.kind && y.status === 'R' && y.id !== x.id && byDay(y, x) < 0).sort(byDay).pop() || null;
 }
 
 // a file opened: its preview large; the one before and after (the arrows); its day and note; its comments
@@ -661,6 +670,8 @@ function viewer(c, list, at, comments) {
       el('button', { type: 'button', disabled: k === 0, onclick: () => move(-1), 'aria-label': 'Προηγούμενο' }, '‹ Προηγούμενο'),
       el('span', { class: 'muted' }, `${k + 1} / ${list.length}`),
       el('button', { type: 'button', disabled: k === list.length - 1, onclick: () => move(1), 'aria-label': 'Επόμενο' }, 'Επόμενο ›'));
+    const before = previousOf(c.files, x);
+    if (before) nav.append(el('button', { type: 'button', onclick: () => { d.close(); location.hash = `#/compare/${c.id}?ids=${before.id},${x.id}`; } }, '⇆ Σύγκριση με την προηγούμενη'));
     const takenIn = el('input', { type: 'date', value: x.taken_on || '', max: today() });
     const noteIn = el('textarea', { rows: 2 }, x.note || '');
     const list2 = el('div', { class: 'comments' });
@@ -714,6 +725,148 @@ function viewer(c, list, at, comments) {
     } catch (e) { pic.replaceChildren(el('p', { class: 'neg' }, e.message)); }
   }
   draw();
+}
+
+// -- the comparison: the exams chosen (of the kinds chosen) side by side, the oldest at the left; the images
+// zoomed and moved together; under each its day, note and comments. At first: the latest and the one before it.
+
+async function comparePage(params, live, id) {
+  const c = await api('clients/' + id);
+  if (!live()) return;
+  if (!c.files) { show(el('h1', {}, 'Σύγκριση εξετάσεων'), el('p', { class: 'muted' }, 'Μόνο για τον ρόλο Ιατρός.')); return; }
+  const files = c.files.filter((x) => x.status === 'R');
+  const comments = {};
+  for (const m of c.comments || []) (comments[m.file_id] = comments[m.file_id] || []).push(m);
+  const allKinds = [...new Set(files.map((x) => x.kind))];
+  let kinds = new Set((params.get('kinds') || '').split(',').filter((k) => allKinds.includes(k)));
+  let chosen = (params.get('ids') || '').split(',').map(Number).filter((n) => files.some((x) => x.id === n));
+  const latestPair = () => {
+    const pool = files.filter((x) => !kinds.size || kinds.has(x.kind)).sort(byDay);
+    const last = pool[pool.length - 1];
+    const before = last ? previousOf(files, last) : null;
+    return [before, last].filter(Boolean).map((x) => x.id);
+  };
+  if (!chosen.length) chosen = latestPair();
+  if (!kinds.size) chosen.forEach((n) => kinds.add(files.find((x) => x.id === n).kind));
+  if (!kinds.size) allKinds.forEach((k) => kinds.add(k));
+  const tickets = {};
+  const ticket = async (x) => (tickets[x.id] = tickets[x.id] || await api(`files/${x.id}/ticket`, {}));
+
+  // -- the choice: the kinds (many), the exams of those kinds (each a box)
+  const kindBox = el('div', { class: 'buttons' });
+  const fileBox = el('div', { class: 'picks' });
+  const zoom = el('input', { type: 'range', min: 100, max: 400, step: 25, value: 100, 'aria-label': 'Ζουμ' });
+  const zoomTxt = el('span', { class: 'muted' }, '100%');
+  const together = el('input', { type: 'checkbox', checked: true });
+  const panes = el('div', { class: 'panes' });
+  const remember = () => {
+    const q = `ids=${chosen.join(',')}&kinds=${[...kinds].join(',')}`;
+    history.replaceState(null, '', `#/compare/${c.id}?${q}`);
+  };
+  const drawChoice = () => {
+    kindBox.replaceChildren(el('span', { class: 'muted' }, 'Είδη: '), ...allKinds.map((k) => el('button', {
+      type: 'button', class: kinds.has(k) ? 'on' : null, 'aria-pressed': kinds.has(k) ? 'true' : 'false',
+      onclick: () => {
+        if (kinds.has(k) && kinds.size > 1) kinds.delete(k); else kinds.add(k);
+        chosen = chosen.filter((n) => kinds.has(files.find((x) => x.id === n).kind));
+        drawChoice(); drawPanes();
+      } }, `${KIND[k] || k} (${files.filter((x) => x.kind === k).length})`)));
+    const pool = files.filter((x) => kinds.has(x.kind)).sort(byDay).reverse();
+    fileBox.replaceChildren(...pool.map((x) => el('label', { class: 'pick' + (chosen.includes(x.id) ? ' on' : '') },
+      el('input', { type: 'checkbox', checked: chosen.includes(x.id), onchange: (ev) => {
+        chosen = ev.target.checked ? [...chosen, x.id] : chosen.filter((n) => n !== x.id);
+        drawChoice(); drawPanes();
+      } }),
+      el('span', {}, el('b', {}, day(dayOf(x))), ' ', KIND[x.kind] || x.kind,
+        el('span', { class: 'muted' }, ' · ', x.file_name, x.note ? ' · ' + x.note : '')))));
+  };
+
+  // -- the exams side by side: the images in a frame each, zoomed (and moved) together
+  let syncing = false;
+  const frames = () => [...panes.querySelectorAll('.frame.zoomable')];
+  const follow = (src) => {
+    if (!together.checked || syncing) return;
+    syncing = true;
+    const fx = src.scrollLeft / Math.max(1, src.scrollWidth - src.clientWidth);
+    const fy = src.scrollTop / Math.max(1, src.scrollHeight - src.clientHeight);
+    for (const f of frames()) {
+      if (f === src) continue;
+      f.scrollLeft = fx * (f.scrollWidth - f.clientWidth);
+      f.scrollTop = fy * (f.scrollHeight - f.clientHeight);
+    }
+    requestAnimationFrame(() => { syncing = false; });
+  };
+  const applyZoom = () => {
+    zoomTxt.textContent = zoom.value + '%';
+    // (100%: all of it in the frame; more: wider than the frame, moved with the scrollbars, the others following)
+    for (const f of frames()) {
+      const i = f.querySelector('img');
+      f.classList.toggle('fit', zoom.value === '100');
+      if (i) i.style.setProperty('width', zoom.value === '100' ? null : zoom.value + '%');
+    }
+  };
+  zoom.addEventListener('input', applyZoom);
+  const pane = (x, k, list) => {
+    const frame = el('div', { class: 'frame' }, el('span', { class: 'muted' }, 'Φόρτωση…'));
+    frame.addEventListener('scroll', () => follow(frame));
+    const first = list[0];
+    const days = Math.round((new Date(dayOf(x)) - new Date(dayOf(first))) / 86400000);
+    const ms = comments[x.id] || [];
+    const list2 = el('div', { class: 'comments' }, ms.length ? ms.map((m) => el('div', { class: 'comment' },
+      el('div', { class: 'muted' }, `${m.created_by} · ${day(m.created_at)}`), el('div', { class: 'body' }, m.body)))
+      : el('p', { class: 'muted' }, 'Κανένα σχόλιο.'));
+    const text = el('textarea', { rows: 2, maxlength: 2000, placeholder: 'Σχόλιο: π.χ. σε σύγκριση με την προηγούμενη…' });
+    const say = el('p', { class: 'neg', role: 'alert' });
+    ticket(x).then((t) => {
+      const m = x.mime || '';
+      let view;
+      if (/^image\/(png|jpeg|gif|webp|bmp)$/.test(m)) { view = el('img', { src: t.url, alt: x.file_name }); frame.classList.add('zoomable'); }
+      else if (/^video\//.test(m)) view = el('video', { src: t.url, controls: true, preload: 'metadata', muted: true });
+      else if (m === 'application/pdf') view = el('iframe', { src: t.url, title: x.file_name });
+      else view = el('p', {}, el('a', { href: t.url, download: x.file_name }, 'Λήψη του αρχείου'), ' (δεν ανοίγει στη σελίδα)');
+      frame.replaceChildren(view);
+      applyZoom();
+    }).catch((e) => frame.replaceChildren(el('p', { class: 'neg' }, e.message)));
+    return el('article', { class: 'pane panel' },
+      el('div', { class: 'phead' }, el('b', {}, day(dayOf(x))),
+        el('span', { class: 'tag' }, k === list.length - 1 && list.length > 1 ? 'τρέχουσα' : k === 0 && list.length > 1 ? 'παλαιότερη' : KIND[x.kind] || x.kind),
+        k > 0 ? el('span', { class: 'muted' }, `+${days} ημ.`) : null,
+        el('button', { type: 'button', class: 'link', title: 'Βγάλ’ την από τη σύγκριση', onclick: () => {
+          chosen = chosen.filter((n) => n !== x.id); remember(); drawChoice(); drawPanes();
+        } }, '✕')),
+      el('div', { class: 'muted small ellipsis' }, `${KIND[x.kind] || x.kind} · ${x.file_name}`),
+      frame,
+      x.note ? el('p', {}, x.note) : null,
+      list2,
+      el('div', { class: 'stack' }, text, el('div', { class: 'buttons' }, el('button', { type: 'button', onclick: async () => {
+        if (!text.value.trim()) return;
+        try { comments[x.id] = await api(`files/${x.id}/comments`, { body: text.value }); text.value = ''; drawPanes(); toast('Το σχόλιο γράφτηκε'); } catch (e) { say.textContent = e.message; }
+      } }, 'Προσθήκη σχολίου')), say));
+  };
+  const play = el('button', { type: 'button', onclick: () => panes.querySelectorAll('video').forEach((v) => { v.currentTime = 0; v.play().catch(() => {}); }) },
+    '▶ Παίξε τα βίντεο μαζί');
+  const drawPanes = () => {
+    remember();
+    const list = chosen.map((n) => files.find((x) => x.id === n)).sort(byDay);
+    play.hidden = list.filter((x) => /^video\//.test(x.mime || '')).length < 2;
+    panes.className = 'panes n' + Math.min(list.length, 4);
+    panes.replaceChildren(...(list.length ? list.map((x, k) => pane(x, k, list))
+      : [el('p', { class: 'muted' }, 'Διάλεξε εξετάσεις από τη λίστα (συνήθως δύο: την τρέχουσα και την προηγούμενη).')]));
+  };
+
+  show(el('h1', {}, 'Σύγκριση εξετάσεων: ', fullName(c), ' ', el('a', { href: `#/client/${c.id}`, class: 'small' }, '‹ καρτέλα')),
+    c.allergies ? el('div', { class: 'allergy on', role: 'alert' }, el('b', {}, 'Αλλεργίες: '), c.allergies) : null,
+    files.length < 2 ? el('p', { class: 'muted' }, 'Χρειάζονται τουλάχιστον δύο εξετάσεις.') : null,
+    el('div', { class: 'panel stack' }, kindBox,
+      el('details', { open: chosen.length < 2 }, el('summary', {}, 'Εξετάσεις'), fileBox),
+      el('div', { class: 'row' },
+        el('button', { type: 'button', onclick: () => { chosen = latestPair(); drawChoice(); drawPanes(); } }, 'Τρέχουσα με την προηγούμενη'),
+        el('label', { class: 'inline' }, 'Ζουμ ', zoom, zoomTxt),
+        el('label', { class: 'inline' }, together, ' μαζί'),
+        play)),
+    panes);
+  drawChoice();
+  drawPanes();
 }
 
 // -- the setup (an admin): doctors and rooms with their hours, services, days off, settings ------------------
@@ -822,6 +975,7 @@ const PAGES = {
   diary: diaryPage,
   clients: (p, live) => (may('DESK') ? clientsPage(p, live) : (location.hash = '#/diary')),
   client: (p, live, id) => clientPage(p, live, id),
+  compare: (p, live, id) => comparePage(p, live, id),
   setup: setupPage,
   users: usersPage,
 };
