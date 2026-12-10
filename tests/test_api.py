@@ -8,6 +8,8 @@ Its users tst_* (ADMIN, DOCTOR, DESK, VIEW), its doctor, service and clients "(l
 at the end, with their appointments and files (in 2099). Without RV_DSN, java or the jar: skipped.
 """
 import datetime
+import struct
+import zlib
 import hashlib
 import json
 import os
@@ -56,6 +58,8 @@ def free_port():
 def clean(cur):
     like = '%' + TAG
     cur.execute("delete from rv_ticket where username like 'tst\\_%' escape '\\'")
+    cur.execute("delete from rv_comment where file_id in (select f.id from rv_file f join rv_client c on c.id = f.client_id "
+                "where c.last_name like :l)", l=like)
     for t in ('rv_access', 'rv_file', 'rv_appt'):
         cur.execute(f"delete from {t} where client_id in (select id from rv_client where last_name like :l)", l=like)
     cur.execute("delete from rv_appt where resource_id in (select id from rv_resource where name like :l)", l=like)
@@ -343,6 +347,63 @@ def test_files(env, tok, place):
     assert {('tst_doc', 'ADD', f), ('tst_doc', 'GET', f), ('tst_doc', 'HIDE', h)} <= acts
     gets = [x for x in card['access'] if x['action'] == 'GET' and x['ref_id'] == f]
     assert len(gets) == 1                                         # (once: not for each part of the video)
+
+
+def png(w, h):
+    """a PNG of w x h (a gradient), without a library"""
+    raw = b''.join(b'\0' + b''.join(bytes((x * 255 // w, y * 255 // h, 128)) for x in range(w)) for y in range(h))
+
+    def chunk(t, d):
+        return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+
+
+def upload(env, token, client, data, **kw):
+    s, r = call(env, f'clients/{client}/files', dict(kw, bytes=len(data)), token)
+    assert s == 200, r
+    assert call(env, f'files/{r["id"]}/chunk?offset=0', token=token, raw=data)[0] == 200
+    s, r = call(env, f'files/{r["id"]}/done', {}, token)
+    assert s == 200, r
+    return r
+
+
+def test_previews_and_comments(env, tok):
+    doc = tok['tst_doc']
+    c = new_client(env, tok, 'Θήτα')
+    x = upload(env, doc, c['id'], png(1200, 800), kind='XRAY', file_name='θώρακας.png', mime='image/png', taken_on=PAST)
+    p = upload(env, doc, c['id'], b'%PDF-1.4 lab', kind='PDF', file_name='εξέταση.pdf', mime='application/pdf')
+    assert x['has_thumb'] == 'Y' and p['has_thumb'] == 'N'
+    # the previews: a ticket each, a JPEG of 320 px; seen with the card (VIEW), not logged as GET
+    s, urls = call(env, f'clients/{c["id"]}/thumbs', {}, doc)
+    assert s == 200 and list(urls) == [str(x['id'])]
+    with urllib.request.urlopen(env['base'] + urls[str(x['id'])], timeout=30) as r:
+        jpg = r.read()
+        assert r.headers['Content-Type'] == 'image/jpeg' and jpg[:2] == b'\xff\xd8'
+        assert struct.unpack('>HH', jpg[jpg.index(b'\xff\xc0') + 5:][:4]) == (213, 320)      # (height, width)
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(env['base'] + f'/api/files/{x["id"]}/thumb?t=nope', timeout=30)
+    assert e.value.code == 403
+    assert call(env, f'clients/{c["id"]}/thumbs', {}, tok['tst_desk'])[0] == 403
+    # the comments of an exam: who, when; removed by their writer only
+    s, r = call(env, f'files/{x["id"]}/comments', {'body': '  Χωρίς ευρήματα.  '}, doc)
+    assert s == 200 and [(m['body'], m['created_by']) for m in r] == [('Χωρίς ευρήματα.', 'tst_doc')]
+    first = r[0]['id']
+    s, r = call(env, f'files/{x["id"]}/comments', {'body': 'Σύγκριση με την προηγούμενη: ίδια.'}, tok['tst_adm'])
+    assert s == 200 and len(r) == 2
+    assert call(env, f'files/{x["id"]}/comments', {'body': ' '}, doc)[1]['error'] == 'RV-151'
+    assert call(env, f'files/{x["id"]}/comments', {'body': 'x'}, tok['tst_desk'])[0] == 403
+    s, r = call(env, f'comments/{first}/drop', {}, tok['tst_adm'])
+    assert s == 400 and r['error'] == 'RV-152'                    # (not his)
+    s, r = call(env, f'comments/{first}/drop', {}, doc)
+    assert s == 200 and [m['created_by'] for m in r] == ['tst_adm']
+    assert call(env, 'comments/999999999/drop', {}, doc)[0] == 404
+    s, card = call(env, f'clients/{c["id"]}', token=doc)
+    f = {y['id']: y for y in card['files']}
+    assert f[x['id']]['comments'] == 1 and f[p['id']]['comments'] == 0
+    assert [m['file_id'] for m in card['comments']] == [x['id']]
+    s, card = call(env, f'clients/{c["id"]}', token=tok['tst_adm'])
+    assert not [a for a in card['access'] if a['action'] == 'GET']                  # (the previews: not GET)
 
 
 def test_health_and_the_pages(env):

@@ -341,6 +341,7 @@ function apptDialog(L, a) {
     el('p', {}, tag(a.status), ' ', a.service_name, ' · ', a.resource_name, ' · ', day(a.starts_at),
       a.phone ? el('span', {}, ' · ', el('a', { href: 'tel:' + a.phone }, a.phone)) : null),
     desk ? el('p', {}, el('a', { href: '#/client/' + a.client_id, onclick: () => d.close() }, 'Η καρτέλα του πελάτη'),
+      may('DOCTOR') ? el('span', {}, ' · ', el('a', { href: `#/client/${a.client_id}?appt=${a.id}`, onclick: () => d.close() }, 'Επισύναψη αρχείων στο ραντεβού')) : null,
       a.files ? ` (${a.files} αρχεία στο ραντεβού)` : '') : null,
     desk && NEXT[a.status].length ? el('div', { class: 'buttons' }, NEXT[a.status].map((s) => el('button', {
       type: 'button', class: s === 'X' || s === 'N' ? 'danger' : (s === 'A' || s === 'D' ? 'primary' : null),
@@ -434,7 +435,7 @@ async function clientPage(params, live, id) {
         el('td', {}, el('a', { href: `#/diary?day=${a.starts_at.slice(0, 10)}` }, day(a.starts_at))), el('td', {}, a.service_name),
         el('td', { class: 'hide-phone' }, a.resource_name), el('td', {}, tag(a.status)),
         el('td', { class: 'hide-phone' }, a.status === 'X' ? a.cancel_reason || '' : a.note || '')))),
-    c.files ? filesPart(c, L) : null,
+    c.files ? filesPart(c, L, params) : null,
     c.access ? el('details', {}, el('summary', {}, `Ποιος είδε την καρτέλα (${c.access.length})`),
       table([['Πότε'], ['Χρήστης'], ['Τι']], c.access.map((x) => el('tr', {},
         el('td', {}, day(x.at)), el('td', {}, x.username),
@@ -444,86 +445,199 @@ async function clientPage(params, live, id) {
 // -- the files of a client: uploaded in pieces, seen with a ticket, hidden ------------------------------------
 
 const kindOf = (mime) => (mime === 'application/pdf' ? 'PDF' : mime.startsWith('video/') ? 'US' : mime.startsWith('image/') ? 'XRAY' : 'OTHER');
+const mimeOf = (f) => f.type || (f.name.toLowerCase().endsWith('.dcm') ? 'application/dicom' : 'application/octet-stream');
+const ICON = { XRAY: 'Ακτινογραφία', US: '▶ Υπέρηχος', PDF: 'PDF', IMG: 'Εικόνα', OTHER: 'Αρχείο' };
+const isMine = (m) => !!session && m.created_by === session.username;
 
-function filesPart(c, L) {
-  const file = el('input', { type: 'file', required: true, accept: 'image/*,video/*,application/pdf,.dcm' });
-  const kind = el('select', {}, Object.entries(KIND).map(([k, t]) => el('option', { value: k }, t)));
-  file.addEventListener('change', () => { if (file.files[0]) kind.value = kindOf(file.files[0].type || ''); });
+// one file up, in pieces (a piece lost: sent once more); its progress in bar, its words in msg
+async function upload(c, L, f, kind, meta, bar, msg) {
+  const nf = await api(`clients/${c.id}/files`, { kind, file_name: f.name, mime: mimeOf(f), bytes: f.size,
+    appt_id: meta.appt, taken_on: meta.taken, note: meta.note });
+  const chunk = nf.chunk || L.chunk || 4194304;
+  for (let off = 0; off < f.size; off += chunk) {
+    const piece = f.slice(off, Math.min(f.size, off + chunk));
+    try {
+      await api(`files/${nf.id}/chunk?offset=${off}`, undefined, piece);
+    } catch (e) {
+      if (e.status === 400 || e.status === 403 || e.status === 404) throw e;
+      await new Promise((r) => setTimeout(r, 1500));
+      await api(`files/${nf.id}/chunk?offset=${off}`, undefined, piece);
+    }
+    bar.value = Math.round(((off + piece.size) / f.size) * 100);
+    msg.textContent = `${size(off + piece.size)} από ${size(f.size)}`;
+  }
+  msg.textContent = 'Έλεγχος…';
+  await api(`files/${nf.id}/done`, {});
+  msg.textContent = 'Ανέβηκε';
+}
+
+// the files of a client: added (many at once, dragged in), seen as a gallery, each opened with its comments
+function filesPart(c, L, params) {
+  const comments = {};
+  for (const m of c.comments || []) (comments[m.file_id] = comments[m.file_id] || []).push(m);
+  // -- the upload: the files chosen (or dragged in), each its kind; their appointment, day and note shared
+  const pick = el('input', { type: 'file', multiple: true, accept: 'image/*,video/*,application/pdf,.dcm', hidden: true });
+  const queue = [];
+  const rows = el('div', { class: 'stack' });
   const appt = el('select', {}, el('option', { value: '' }, '—'),
     c.appts.filter((a) => a.status !== 'X').map((a) => el('option', { value: String(a.id) }, `${day(a.starts_at)} ${a.service_name}`)));
-  const taken = el('input', { type: 'date', value: today() });
-  const note = el('input', { placeholder: 'σημείωση' });
-  const bar = el('progress', { max: 100, value: 0, hidden: true });
-  const msg = el('p', { class: 'muted', role: 'status' });
-  const go = el('button', { class: 'primary', type: 'submit' }, 'Ανέβασμα');
-  const form = el('form', {
-    class: 'panel stack',
-    onsubmit: async (ev) => {
-      ev.preventDefault();
-      const f = file.files[0];
-      if (!f) return;
-      go.disabled = true;
-      bar.hidden = false;
+  appt.value = params.get('appt') || '';
+  const taken = el('input', { type: 'date', value: today(), max: today() });
+  const note = el('input', { placeholder: 'π.χ. θώρακας F/P' });
+  const go = el('button', { class: 'primary', type: 'button', hidden: true }, 'Ανέβασμα');
+  const add = (list) => {
+    for (const f of list) {
+      const kind = el('select', { 'aria-label': 'Είδος ' + f.name }, Object.entries(KIND).map(([k, t]) => el('option', { value: k }, t)));
+      kind.value = kindOf(mimeOf(f));
+      const bar = el('progress', { max: 100, value: 0 });
+      const msg = el('span', { class: 'muted' }, size(f.size));
+      const row = el('div', { class: 'qrow' }, el('b', {}, f.name), kind, bar, msg);
+      queue.push({ f, kind, bar, msg, row });
+      rows.append(row);
+    }
+    go.hidden = queue.length === 0;
+    go.textContent = queue.length === 1 ? 'Ανέβασμα' : `Ανέβασμα (${queue.length})`;
+  };
+  pick.addEventListener('change', () => { add(pick.files); pick.value = ''; });
+  const drop = el('div', { class: 'drop', tabindex: 0, role: 'button',
+    onclick: () => pick.click(),
+    onkeydown: (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick.click(); } },
+    ondragover: (ev) => { ev.preventDefault(); drop.classList.add('on'); },
+    ondragleave: () => drop.classList.remove('on'),
+    ondrop: (ev) => { ev.preventDefault(); drop.classList.remove('on'); add(ev.dataTransfer.files); } },
+  el('b', {}, 'Επισύναψη: '), 'σύρε εδώ ακτινογραφίες, βίντεο υπερήχων, PDF εξετάσεων, ή πάτα για να τα διαλέξεις');
+  go.addEventListener('click', async () => {
+    go.disabled = true;
+    let ok = 0;
+    for (const q of queue) {
+      if (q.done) continue;
+      q.kind.disabled = true;
       try {
-        const mime = f.type || (f.name.toLowerCase().endsWith('.dcm') ? 'application/dicom' : 'application/octet-stream');
-        const nf = await api(`clients/${c.id}/files`, { kind: kind.value, file_name: f.name, mime, bytes: f.size,
-          appt_id: appt.value, taken_on: taken.value, note: note.value });
-        const chunk = nf.chunk || L.chunk || 4194304;
-        for (let off = 0; off < f.size; off += chunk) {
-          const piece = f.slice(off, Math.min(f.size, off + chunk));
-          try {
-            await api(`files/${nf.id}/chunk?offset=${off}`, undefined, piece);
-          } catch (e) {
-            if (e.status === 400 || e.status === 403 || e.status === 404) throw e;
-            await new Promise((r) => setTimeout(r, 1500));        // (the network: once more, the same piece)
-            await api(`files/${nf.id}/chunk?offset=${off}`, undefined, piece);
-          }
-          bar.value = Math.round(((off + piece.size) / f.size) * 100);
-          msg.textContent = `${size(off + piece.size)} από ${size(f.size)}`;
-        }
-        msg.textContent = 'Έλεγχος…';
-        await api(`files/${nf.id}/done`, {});
-        toast('Το αρχείο ανέβηκε');
-        route();
-      } catch (e) {
-        msg.textContent = e.message;
-        msg.className = 'neg';
-        go.disabled = false;
-      }
-    },
-  }, el('div', { class: 'grid2' }, el('label', {}, 'Αρχείο', file), el('label', {}, 'Είδος', kind),
-    el('label', {}, 'Ραντεβού', appt), el('label', {}, 'Ημέρα εξέτασης', taken)),
-  el('label', {}, 'Σημείωση', note), bar, msg, el('div', { class: 'buttons' }, go));
-  return el('section', {}, el('h2', {}, 'Αρχεία (ακτινογραφίες, υπέρηχοι, εξετάσεις)'),
-    form,
-    table([['Ημέρα'], ['Είδος'], ['Αρχείο'], ['Μέγεθος', 'num'], ['Σημείωση', 'hide-phone'], ['']],
-      c.files.map((x) => el('tr', { class: x.status === 'H' ? 'x' : null },
-        el('td', {}, day(x.taken_on || x.created_at)), el('td', {}, KIND[x.kind] || x.kind),
-        el('td', {}, x.file_name), el('td', { class: 'num' }, size(x.bytes)),
-        el('td', { class: 'hide-phone' }, x.status === 'H' ? 'Κρυμμένο: ' + (x.hide_reason || '') : x.note || ''),
-        el('td', {}, el('div', { class: 'buttons' },
-          el('button', { type: 'button', onclick: () => viewFile(x) }, 'Άνοιγμα'),
+        await upload(c, L, q.f, q.kind.value, { appt: appt.value, taken: taken.value, note: note.value }, q.bar, q.msg);
+        q.done = true;
+        ok += 1;
+      } catch (e) { q.msg.textContent = e.message; q.msg.className = 'neg'; q.kind.disabled = false; }
+    }
+    go.disabled = false;
+    if (queue.every((q) => q.done)) { toast(ok === 1 ? 'Το αρχείο ανέβηκε' : `Ανέβηκαν ${ok} αρχεία`); route(); }
+  });
+  const form = el('div', { class: 'panel stack' }, drop, pick, rows,
+    el('div', { class: 'grid2' }, el('label', {}, 'Ραντεβού', appt), el('label', {}, 'Ημέρα εξέτασης', taken),
+      el('label', {}, 'Σημείωση', note)),
+    el('div', { class: 'buttons' }, go));
+
+  // -- the gallery: a tile each (the preview of an image; else its kind), filtered by kind
+  const kinds = [...new Set(c.files.map((x) => x.kind))];
+  let only = '';
+  const grid = el('div', { class: 'gallery' });
+  const pics = {};
+  const draw = () => {
+    const shown = c.files.filter((x) => !only || x.kind === only);
+    grid.replaceChildren(...(shown.length ? shown.map((x, k) => {
+      const img = x.has_thumb === 'Y' ? el('img', { alt: '', loading: 'lazy' }) : null;
+      if (img && pics[x.id]) img.src = pics[x.id];
+      if (img) img.dataset.file = x.id;
+      const n = (comments[x.id] || []).length;
+      return el('button', { type: 'button', class: 'tile' + (x.status === 'H' ? ' x' : ''), title: x.file_name,
+        onclick: () => viewer(c, shown, k, comments) },
+      el('div', { class: 'pic k' + x.kind }, img || el('span', {}, ICON[x.kind] || x.kind)),
+      el('div', { class: 'cap' }, el('b', {}, KIND[x.kind] || x.kind), ' ', day(x.taken_on || x.created_at),
+        n ? el('span', { class: 'tag' }, `💬 ${n}`) : null, x.status === 'H' ? el('span', { class: 'tag sX' }, 'κρυμμένο') : null),
+      el('div', { class: 'cap muted' }, x.file_name));
+    }) : [el('p', { class: 'muted' }, 'Κανένα αρχείο ακόμα.')]));
+  };
+  const chips = kinds.length > 1 ? el('div', { class: 'buttons' }, ['', ...kinds].map((k) => el('button', {
+    type: 'button', class: k === only ? 'on' : null,
+    onclick: (ev) => { only = k; chips.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b === ev.currentTarget)); draw(); },
+  }, k ? KIND[k] : 'Όλα'))) : null;
+  draw();
+  if (c.files.some((x) => x.has_thumb === 'Y')) {
+    api(`clients/${c.id}/thumbs`, {}).then((urls) => {
+      Object.assign(pics, urls);
+      grid.querySelectorAll('img[data-file]').forEach((i) => { i.src = urls[i.dataset.file] || ''; });
+    }).catch(fail);
+  }
+  if (params.get('appt')) setTimeout(() => form.scrollIntoView({ block: 'center' }), 0);
+  return el('section', {}, el('h2', {}, `Αρχεία (${c.files.length}): ακτινογραφίες, υπέρηχοι, εξετάσεις`),
+    form, chips, grid);
+}
+
+// a file opened: its preview large; the one before and after (the arrows); its day and note; its comments
+function viewer(c, list, at, comments) {
+  let k = at;
+  let changed = false;
+  const body = el('div', { class: 'viewbox' });
+  const d = dialog('', body, true);
+  d.addEventListener('close', () => { if (changed) route(); });
+  const head = d.querySelector('h2');
+  const move = (n) => { if (k + n >= 0 && k + n < list.length) { k += n; draw(); } };
+  d.addEventListener('keydown', (ev) => {
+    if (ev.target.closest('input, textarea, select')) return;
+    if (ev.key === 'ArrowLeft') move(-1);
+    if (ev.key === 'ArrowRight') move(1);
+  });
+  async function draw() {
+    const x = list[k];
+    head.textContent = `${KIND[x.kind] || x.kind}: ${x.file_name}`;
+    const pic = el('div', { class: 'viewer' }, el('span', { class: 'muted' }, 'Φόρτωση…'));
+    const say = el('p', { class: 'neg', role: 'alert' });
+    const nav = el('div', { class: 'buttons' },
+      el('button', { type: 'button', disabled: k === 0, onclick: () => move(-1), 'aria-label': 'Προηγούμενο' }, '‹ Προηγούμενο'),
+      el('span', { class: 'muted' }, `${k + 1} / ${list.length}`),
+      el('button', { type: 'button', disabled: k === list.length - 1, onclick: () => move(1), 'aria-label': 'Επόμενο' }, 'Επόμενο ›'));
+    const takenIn = el('input', { type: 'date', value: x.taken_on || '', max: today() });
+    const noteIn = el('textarea', { rows: 2 }, x.note || '');
+    const list2 = el('div', { class: 'comments' });
+    const drawComments = () => {
+      const ms = comments[x.id] || [];
+      list2.replaceChildren(...(ms.length ? ms.map((m) => el('div', { class: 'comment' },
+        el('div', { class: 'muted' }, `${m.created_by} · ${day(m.created_at)}`,
+          isMine(m) && x.status === 'R' ? el('button', { type: 'button', class: 'link danger', onclick: async () => {
+            if (!confirm('Να φύγει το σχόλιο; (μένει στη βάση, δεν φαίνεται)')) return;
+            try { comments[x.id] = await api(`comments/${m.id}/drop`, {}); changed = true; drawComments(); } catch (e) { say.textContent = e.message; }
+          } }, 'διαγραφή') : null),
+        el('div', { class: 'body' }, m.body))) : [el('p', { class: 'muted' }, 'Κανένα σχόλιο.')]));
+    };
+    drawComments();
+    const text = el('textarea', { rows: 3, placeholder: 'Σχόλιο για την εξέταση: ευρήματα, σύγκριση, οδηγίες…', maxlength: 2000 });
+    body.replaceChildren(
+      el('div', { class: 'stack' }, pic, nav),
+      el('div', { class: 'stack side' },
+        el('p', { class: 'muted' }, size(x.bytes), ' · ανέβηκε ', day(x.created_at), ' από ', x.created_by,
+          x.appt_at ? ` · ραντεβού ${day(x.appt_at)}` : '', x.status === 'H' ? el('b', { class: 'neg' }, ` · κρυμμένο: ${x.hide_reason}`) : ''),
+        el('label', {}, 'Ημέρα εξέτασης', takenIn), el('label', {}, 'Σημείωση', noteIn),
+        el('div', { class: 'buttons' },
+          el('button', { type: 'button', onclick: async () => {
+            try {
+              await api(`files/${x.id}/note`, { taken_on: takenIn.value, note: noteIn.value });
+              x.taken_on = takenIn.value; x.note = noteIn.value; changed = true; toast('Αποθηκεύτηκε');
+            } catch (e) { say.textContent = e.message; }
+          } }, 'Αποθήκευση'),
           x.status === 'R' ? el('button', { type: 'button', class: 'danger', onclick: async () => {
             const reason = prompt('Γιατί κρύβεται το αρχείο; (μένει στη βάση, φαίνεται ποιος το έκρυψε)');
             if (reason === null) return;
-            try { await api(`files/${x.id}/hide`, { reason }); route(); } catch (e) { fail(e); }
-          } }, 'Απόκρυψη') : null))))));
-}
-
-async function viewFile(x) {
-  try {
-    const t = await api(`files/${x.id}/ticket`, {});
-    const m = x.mime || '';
-    let view;
-    if (/^image\/(png|jpeg|gif|webp|bmp)$/.test(m)) view = el('img', { src: t.url, alt: x.file_name });
-    else if (/^video\//.test(m)) view = el('video', { src: t.url, controls: true, preload: 'metadata' });
-    else if (m === 'application/pdf') view = el('iframe', { src: t.url, title: x.file_name });
-    else view = el('p', {}, el('a', { href: t.url, download: x.file_name }, 'Λήψη του αρχείου'), ' (δεν ανοίγει στη σελίδα)');
-    dialog(`${KIND[x.kind] || x.kind}: ${x.file_name}`, el('div', { class: 'stack' },
-      el('div', { class: 'viewer' }, view),
-      el('p', { class: 'muted' }, size(x.bytes), x.note ? ' · ' + x.note : '', ' · ',
-        el('a', { href: t.url, download: x.file_name }, 'Λήψη'))), true);
-  } catch (e) { fail(e); }
+            try { await api(`files/${x.id}/hide`, { reason }); x.status = 'H'; x.hide_reason = reason; changed = true; draw(); } catch (e) { say.textContent = e.message; }
+          } }, 'Απόκρυψη') : null),
+        el('h3', {}, 'Σχόλια'), list2,
+        x.status === 'R' ? el('div', { class: 'stack' }, text, el('div', { class: 'buttons' }, el('button', { type: 'button', class: 'primary', onclick: async () => {
+          if (!text.value.trim()) return;
+          try { comments[x.id] = await api(`files/${x.id}/comments`, { body: text.value }); text.value = ''; changed = true; drawComments(); } catch (e) { say.textContent = e.message; }
+        } }, 'Προσθήκη σχολίου'))) : null,
+        say));
+    try {
+      const t = await api(`files/${x.id}/ticket`, {});
+      if (list[k] !== x) return;                    // (moved on meanwhile)
+      const m = x.mime || '';
+      let view;
+      if (/^image\/(png|jpeg|gif|webp|bmp)$/.test(m)) view = el('img', { src: t.url, alt: x.file_name });
+      else if (/^video\//.test(m)) view = el('video', { src: t.url, controls: true, preload: 'metadata' });
+      else if (m === 'application/pdf') view = el('iframe', { src: t.url, title: x.file_name });
+      else view = el('p', {}, el('a', { href: t.url, download: x.file_name }, 'Λήψη του αρχείου'), ' (δεν ανοίγει στη σελίδα)');
+      pic.replaceChildren(view);
+      nav.append(el('a', { href: t.url, download: x.file_name }, 'Λήψη'));
+    } catch (e) { pic.replaceChildren(el('p', { class: 'neg' }, e.message)); }
+  }
+  draw();
 }
 
 // -- the setup (an admin): doctors and rooms with their hours, services, days off, settings ------------------
