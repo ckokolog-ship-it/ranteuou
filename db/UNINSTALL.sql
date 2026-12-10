@@ -12,6 +12,7 @@ drop view rv_agenda;
 drop package rv_core;
 drop package rv_auth;
 drop table rv_access purge;
+drop table rv_comment purge;
 drop table rv_file purge;
 drop table rv_appt purge;
 drop table rv_client purge;

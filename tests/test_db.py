@@ -79,7 +79,7 @@ def test_installed(cur):
     cur.execute("select count(*) from user_objects where status <> 'VALID'")
     assert cur.fetchone()[0] == 0
     cur.execute("select count(*) from user_tables where table_name like 'RV\\_%' escape '\\'")
-    assert cur.fetchone()[0] == 12
+    assert cur.fetchone()[0] == 13
     cur.execute("select securefile from user_lobs where table_name = 'RV_FILE' and column_name = 'CONTENT'")
     assert cur.fetchone()[0] == 'YES'
     cur.execute("select name, value from rv_setting order by name")
@@ -270,6 +270,30 @@ def test_files(cur, setup):
     assert cur.fetchone() == ('H', 'λάθος πελάτης')
     err(cur, 'RV-133', proc, 'hide_file', f, 'ξανά')
     proc(cur, 'set_file_note', f, datetime.date(2020, 5, 2), 'νέα σημείωση')
+
+
+def test_comments(cur, setup):
+    f = new_file(cur, setup, 'PDF', 'application/pdf')
+    err(cur, 'RV-133', fn, 'add_comment', int, f, 'όχι ακόμα')         # (not ready yet)
+    write(cur, f, b'%PDF-1.4 test')
+    proc(cur, 'file_ready', f, 13, hashlib.sha256(b'%PDF-1.4 test').hexdigest())
+    err(cur, 'RV-151', fn, 'add_comment', int, f, '  ')
+    err(cur, 'RV-151', fn, 'add_comment', int, f, 'x' * 2001)
+    cur.execute("begin dbms_session.set_identifier('maria'); end;")
+    try:
+        c1 = fn(cur, 'add_comment', int, f, ' Φυσιολογικά ευρήματα ')
+        c2 = fn(cur, 'add_comment', int, f, 'Επανάληψη σε 6 μήνες')
+        cur.execute("begin dbms_session.set_identifier('nikos'); end;")
+        err(cur, 'RV-152', proc, 'drop_comment', c1)             # (not his)
+        cur.execute("begin dbms_session.set_identifier('maria'); end;")
+        proc(cur, 'drop_comment', c2)
+        err(cur, 'RV-152', proc, 'drop_comment', c2)
+    finally:
+        cur.execute("begin dbms_session.clear_identifier; end;")
+    cur.execute('select body, created_by from rv_comment where file_id = :1 and dropped_at is null', [f])
+    assert cur.fetchall() == [('Φυσιολογικά ευρήματα', 'maria')]
+    cur.execute('select comments, has_thumb from rv_client_files where id = :1', [f])
+    assert cur.fetchone() == (1, 'N')
 
 
 def test_uploads_left_half_way(cur, setup):

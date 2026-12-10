@@ -19,7 +19,9 @@ join rv_service s on s.id = a.service_id;
 
 create or replace view rv_client_files as
 select f.id, f.client_id, f.appt_id, f.kind, f.file_name, f.mime, f.bytes, f.sha256, f.taken_on, f.note,
-       f.status, f.hide_reason, f.created_at, f.created_by, a.starts_at appt_at
+       f.status, f.hide_reason, f.created_at, f.created_by, a.starts_at appt_at,
+       case when f.thumb is not null then 'Y' else 'N' end has_thumb,
+       (select count(*) from rv_comment m where m.file_id = f.id and m.dropped_at is null) comments
 from rv_file f
 left join rv_appt a on a.id = f.appt_id
 where f.status in ('R', 'H');

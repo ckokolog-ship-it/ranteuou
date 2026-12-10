@@ -39,10 +39,14 @@ async function shot(page, name) {
 // a little PNG (8x8, red): an X-ray of the tests
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC', 'base64');
 
+// a little PDF: an exam of the tests
+const PDF = Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj '
+  + '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n');
+
 let page = null;
+const errors = [];
 (async () => {
   const browser = await chromium.launch();
-  const errors = [];
   async function newPage(phone) {
     const ctx = await browser.newContext(phone ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }
       : { viewport: { width: 1280, height: 900 }, deviceScaleFactor: SHOTS ? 2 : 1 });
@@ -99,22 +103,48 @@ let page = null;
   ok(!(await page.textContent('main')).includes('Αρχεία ('), 'DESK: no files');
   await noStray(page, 'the card');
 
-  // DOCTOR: an X-ray uploaded to the card, seen in the page
+  // DOCTOR: two files at once (an X-ray, a PDF) attached to the card; the gallery with the preview; a file opened,
+  // the next one with the arrow; a comment on the exam
   const doc = await newPage(false);
+  page = doc;
   await login(doc, 'tst_doc', PW.tst_doc);
   await doc.waitForSelector('#nav a');
   await doc.goto(`${BASE}/web/index.html#/client/${CLIENT}`);
-  await doc.waitForSelector('input[type=file]');
-  await doc.setInputFiles('input[type=file]', { name: 'ακτινογραφία.png', mimeType: 'image/png', buffer: PNG });
-  ok((await doc.inputValue('main select >> nth=0')) === 'XRAY', 'an image: an X-ray');
-  await doc.click('button:has-text("Ανέβασμα")');
-  await doc.waitForSelector('td:has-text("ακτινογραφία.png")');
-  ok(true, 'uploaded');
-  await doc.click('button:has-text("Άνοιγμα")');
+  await doc.waitForSelector('.drop');
+  await doc.setInputFiles('input[type=file]', [
+    { name: 'ακτινογραφία.png', mimeType: 'image/png', buffer: PNG },
+    { name: 'εξέταση αίματος.pdf', mimeType: 'application/pdf', buffer: PDF }]);
+  const kinds = await doc.$$eval('.qrow select', (s) => s.map((x) => x.value));
+  ok(kinds.join() === 'XRAY,PDF', 'each file its kind (' + kinds.join() + ')');
+  await doc.click('button:has-text("Ανέβασμα (2)")');
+  await doc.waitForSelector('.tile:has-text("εξέταση αίματος.pdf")');
+  ok((await doc.$$('.gallery .tile')).length === 2, 'both in the gallery');
+  await doc.waitForFunction(() => { const i = document.querySelector('.tile img'); return i && i.complete && i.naturalWidth > 0; });
+  ok(true, 'the preview of the X-ray');
+  await noStray(doc, 'the gallery');
+  await shot(doc, 'gallery');
+  await doc.click('.tile:has-text("ακτινογραφία.png")');
   await doc.waitForSelector('dialog[open] .viewer img');
   await doc.waitForFunction(() => document.querySelector('dialog[open] .viewer img').naturalWidth === 8);
-  ok(true, 'seen in the page');
+  ok(true, 'opened in the page');
+  await doc.fill('dialog[open] textarea[placeholder^="Σχόλιο"]', 'Χωρίς ευρήματα <b>ok</b>');
+  await doc.click('dialog[open] button:has-text("Προσθήκη σχολίου")');
+  await doc.waitForSelector('dialog[open] .comment .body');
+  ok((await doc.textContent('dialog[open] .comment .body')) === 'Χωρίς ευρήματα <b>ok</b>', 'the comment, as text');
   await shot(doc, 'file');
+  await doc.keyboard.press('Escape');
+  await doc.waitForSelector('dialog[open]', { state: 'detached' });
+  await doc.waitForSelector('.tile:has-text("💬 1")');
+  ok(true, 'the gallery: its comment counted');
+  await doc.click('.tile:has-text("ακτινογραφία.png")');
+  await doc.waitForSelector('dialog[open] .viewer img');
+  await doc.click('dialog[open] h2');
+  // (the newest first: the PDF, uploaded after it, is the one before)
+  ok((await doc.textContent('dialog[open] .buttons .muted')) === '2 / 2', 'the X-ray: second of two');
+  await doc.keyboard.press('ArrowLeft');
+  await doc.waitForSelector('dialog[open] .viewer iframe');
+  ok((await doc.textContent('dialog[open] h2')).includes('εξέταση αίματος.pdf'), 'the arrow: the PDF');
+  await doc.keyboard.press('Escape');
   await noStray(doc, 'the files');
 
   // ADMIN: the setup and the users; who looked
@@ -150,6 +180,7 @@ let page = null;
   process.exit(failed ? 1 : 0);
 })().catch(async (e) => {
   console.log('FAIL ' + e);
+  if (errors.length) console.log('errors in the pages: ' + errors.join(' | '));
   if (page) console.log(await page.content().catch(() => ''));
   process.exit(1);
 });

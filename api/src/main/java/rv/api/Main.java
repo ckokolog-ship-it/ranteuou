@@ -24,6 +24,7 @@ public final class Main {
     }
 
     public static void main(String[] args) throws Exception {
+        System.setProperty("java.awt.headless", "true");       // (the previews of images: no screen)
         String bind = env("RV_API_BIND", "127.0.0.1");
         int port = Integer.parseInt(env("RV_API_PORT", "8096"));
         Db db = Db.fromEnvironment();

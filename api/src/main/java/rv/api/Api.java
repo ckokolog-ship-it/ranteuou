@@ -52,6 +52,8 @@ import java.util.regex.Pattern;
  *   POST /api/files/{id}/chunk?offset=N  (its bytes, at most 8 MB)        POST /api/files/{id}/done   (DOCTOR)
  *   POST /api/files/{id}/ticket          a link to see it, a few minutes: GET /api/files/{id}/content?t=...
  *   POST /api/files/{id}/hide {reason}   POST /api/files/{id}/note {taken_on, note}                    (DOCTOR)
+ *   POST /api/clients/{id}/thumbs        the previews of its images: {file id: GET /api/files/{id}/thumb?t=...}
+ *   POST /api/files/{id}/comments {body} a comment on an exam     POST /api/comments/{id}/drop (its writer)  (DOCTOR)
  *   GET  /api/setup                      resources and their hours, services, days off, settings      (ADMIN)
  *   POST /api/resources {id, name, kind, username, color, active}   POST /api/resources/{id}/hours [{dow, from, to}]
  *   POST /api/services {id, name, minutes, price, color, active}    POST /api/off {resource_id, from, to, reason}
@@ -68,6 +70,10 @@ final class Api {
     /** shown in the page as they are; any other kind only downloaded (an HTML or SVG is never run here) */
     private static final Pattern INLINE = Pattern.compile(
             "image/(png|jpeg|gif|webp|bmp)|video/(mp4|webm|ogg|quicktime)|application/pdf");
+    /** the previews: of these images, up to this size; their longer side */
+    private static final Pattern THUMB_OF = Pattern.compile("image/(png|jpeg|gif|bmp)");
+    private static final long THUMB_MAX_BYTES = 200L * 1024 * 1024;
+    private static final int THUMB = 320;
     private static final Pattern RANGE = Pattern.compile("bytes=(\\d*)-(\\d*)");
     private final Db db;
     private final Bank bank;
@@ -95,6 +101,10 @@ final class Api {
             if (("GET".equals(method) || "HEAD".equals(method)) && p.length == 3 && "files".equals(p[0])
                     && "content".equals(p[2])) {
                 content(ex, Http.id(p[1]));
+                return;
+            }
+            if ("GET".equals(method) && p.length == 3 && "files".equals(p[0]) && "thumb".equals(p[2])) {
+                thumb(ex, Http.id(p[1]));
                 return;
             }
             Object out;
@@ -327,8 +337,12 @@ final class Api {
         if (u.may("DOCTOR")) {
             out.put("files", Db.rows(c, """
                     select id, appt_id, kind, file_name, mime, bytes, taken_on, note, status, hide_reason, created_at,
-                           created_by, appt_at
+                           created_by, appt_at, has_thumb, comments
                     from rv_client_files where client_id = ? order by nvl(taken_on, trunc(created_at)) desc, id desc""", id));
+            out.put("comments", Db.rows(c, """
+                    select m.id, m.file_id, m.body, m.created_at, m.created_by
+                    from rv_comment m join rv_file f on f.id = m.file_id
+                    where f.client_id = ? and m.dropped_at is null order by m.created_at, m.id""", id));
         }
         if (u.may("ADMIN")) {
             out.put("access", Db.rows(c, """
@@ -386,6 +400,18 @@ final class Api {
                     Db.exec(c, "begin rv_core.set_client_active(?, ?); end;", id, Http.text(in, "active", true));
                     return card(c, u, id);
                 }
+                if (p.length == 3 && "thumbs".equals(p[2])) {
+                    need(u, "DOCTOR");
+                    Map<String, Object> urls = new LinkedHashMap<>();
+                    for (Map<String, Object> f : Db.rows(c, "select id from rv_file where client_id = ? "
+                            + "and status in ('R', 'H') and thumb is not null", id)) {
+                        long fid = ((Number) f.get("id")).longValue();
+                        String t = token();
+                        Db.exec(c, "begin rv_auth.new_ticket(?, ?, ?); end;", hash(t), u.username(), fid);
+                        urls.put(String.valueOf(fid), "/api/files/" + fid + "/thumb?t=" + t);
+                    }
+                    return urls;
+                }
                 if (p.length == 3 && "files".equals(p[2])) {
                     need(u, "DOCTOR");
                     Object b = in.get("bytes");
@@ -426,7 +452,23 @@ final class Api {
                                 Http.text(in, "note", false));
                         return Map.of("ok", true);
                     }
+                    case "comments" -> {
+                        callId(c, "rv_core.add_comment(?, ?)", id, Http.text(in, "body", false));
+                        return comments(c, id);
+                    }
                     default -> throw new Http.Fail(404, "not_found", "no such endpoint");
+                }
+            }
+            case "comments" -> {
+                need(u, "DOCTOR");
+                if (p.length == 3 && "drop".equals(p[2])) {
+                    long id = Http.id(p[1]);
+                    List<Map<String, Object>> f = Db.rows(c, "select file_id from rv_comment where id = ?", id);
+                    if (f.isEmpty()) {
+                        throw new Http.Fail(404, "not_found", "Δεν υπάρχει σχόλιο " + id);
+                    }
+                    Db.exec(c, "begin rv_core.drop_comment(?); end;", id);       // (RV-152: none, or not yours)
+                    return comments(c, ((Number) f.get(0).get("file_id")).longValue());
                 }
             }
             case "off", "services", "settings", "users" -> {
@@ -496,6 +538,12 @@ final class Api {
             }
         }
         throw new Http.Fail(404, "not_found", "no such endpoint");
+    }
+
+    private static Object comments(Connection c, long fileId) throws SQLException {
+        return Db.rows(c, """
+                select id, file_id, body, created_at, created_by from rv_comment
+                where file_id = ? and dropped_at is null order by created_at, id""", fileId);
     }
 
     private static Object appt(Connection c, long id) throws SQLException {
@@ -572,8 +620,76 @@ final class Api {
         }
         String sha = HexFormat.of().formatHex(md.digest());
         Db.exec(c, "begin rv_core.file_ready(?, ?, ?); rv_core.seen('FILE', ?, 'ADD'); end;", id, n, sha, id);
-        return Db.rows(c, "select id, client_id, appt_id, kind, file_name, mime, bytes, sha256, taken_on, note, status "
-                + "from rv_client_files where id = ?", id).get(0);
+        preview(c, id, n);
+        return Db.rows(c, "select id, client_id, appt_id, kind, file_name, mime, bytes, sha256, taken_on, note, status, "
+                + "has_thumb from rv_client_files where id = ?", id).get(0);
+    }
+
+    /** an image: its preview (a JPEG, at most THUMB px), kept beside it; an image it cannot read: none (no error) */
+    private static void preview(Connection c, long id, long bytes) throws SQLException {
+        List<Map<String, Object>> r = Db.rows(c, "select mime from rv_file where id = ?", id);
+        if (bytes > THUMB_MAX_BYTES || !THUMB_OF.matcher(String.valueOf(r.get(0).get("mime"))).matches()) {
+            return;
+        }
+        byte[] jpeg;
+        try (PreparedStatement st = c.prepareStatement("select content from rv_file where id = ?")) {
+            st.setLong(1, id);
+            try (ResultSet rs = st.executeQuery()) {
+                rs.next();
+                try (InputStream in = rs.getBlob(1).getBinaryStream()) {
+                    jpeg = Thumb.of(in, THUMB);
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            System.err.println("== rv-api: no preview of the file " + id + ": " + e);
+            return;
+        }
+        if (jpeg != null) {
+            try (PreparedStatement st = c.prepareStatement("update rv_file set thumb = ? where id = ?")) {
+                st.setBytes(1, jpeg);
+                st.setLong(2, id);
+                st.executeUpdate();
+            }
+        }
+    }
+
+    /** the preview of an image, with a ticket (POST /api/clients/{id}/thumbs): the card was seen (VIEW), so not logged */
+    private void thumb(HttpExchange ex, long id) throws IOException {
+        try (Connection c = db.connection()) {
+            try (CallableStatement cs = c.prepareCall("{? = call rv_auth.ticket_user(?, ?)}")) {
+                cs.registerOutParameter(1, Types.VARCHAR);
+                cs.setString(2, hash(Http.query(ex).getOrDefault("t", "")));
+                cs.setLong(3, id);
+                cs.execute();
+            }
+            byte[] b = null;
+            try (PreparedStatement st = c.prepareStatement("select thumb from rv_file where id = ? and status in ('R', 'H')")) {
+                st.setLong(1, id);
+                try (ResultSet rs = st.executeQuery()) {
+                    if (rs.next()) {
+                        b = rs.getBytes(1);
+                    }
+                }
+            }
+            c.rollback();
+            if (b == null) {
+                throw new Http.Fail(404, "not_found", "Δεν υπάρχει προεπισκόπηση του αρχείου " + id);
+            }
+            var h = ex.getResponseHeaders();
+            h.set("Content-Type", "image/jpeg");
+            h.set("Cache-Control", "private, max-age=600");
+            h.set("X-Content-Type-Options", "nosniff");
+            ex.sendResponseHeaders(200, b.length);
+            try (OutputStream o = ex.getResponseBody()) {
+                o.write(b);
+            }
+        } catch (Http.Fail f) {
+            sendError(ex, f);
+        } catch (SQLException e) {
+            sendError(ex, Http.fromSql(e));
+        } finally {
+            ex.close();
+        }
     }
 
     /**

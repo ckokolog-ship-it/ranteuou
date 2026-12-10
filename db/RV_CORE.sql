@@ -8,6 +8,7 @@
 --   free times        free_slots (pipelined: select * from table(rv_core.free_slots(:res, :day, :service)))
 --   files             new_file (status U, empty content: the REST service writes it in pieces), file_ready (its
 --                     length and SHA-256 checked), hide_file (its reason), purge_uploads (those left half-way)
+--   comments          add_comment (on a ready file), drop_comment (by its writer: kept, not shown)
 --   who looked        seen (RV_ACCESS: every card and file a user saw, got or added)
 
 -- a free time of a resource (free_slots)
@@ -67,6 +68,10 @@ create or replace package rv_core as
   procedure set_file_note(p_id number, p_taken_on date, p_note varchar2);
   -- the uploads left half-way (status U, older than UPLOAD_HOURS, 24): deleted; how many
   function purge_uploads return number;
+
+  -- a comment on a ready file (RV-151: empty or over 2000 characters); put aside by its writer only (RV-152)
+  function add_comment(p_file_id number, p_body varchar2) return number;
+  procedure drop_comment(p_id number);
 
   -- a user saw (VIEW), got (GET), added (ADD), hid (HIDE) a card of a client (CLIENT) or a file (FILE)
   procedure seen(p_what varchar2, p_ref_id number, p_action varchar2);
@@ -557,6 +562,31 @@ create or replace package body rv_core as
      where status = 'U' and created_at < sysdate - to_number(setting('UPLOAD_HOURS', '24')) / 24;
     n := sql%rowcount;
     return n;
+  end;
+
+  function add_comment(p_file_id number, p_body varchar2) return number is
+    n number;
+    v number;
+  begin
+    if trim(p_body) is null or length(trim(p_body)) > 2000 then
+      fail(51, 'το σχόλιο: από 1 έως 2000 χαρακτήρες');
+    end if;
+    select count(*) into n from rv_file where id = p_file_id and status = 'R';
+    if n = 0 then
+      fail(33, 'δεν υπάρχει (έτοιμο) αρχείο ' || p_file_id);
+    end if;
+    insert into rv_comment (file_id, body, created_by) values (p_file_id, trim(p_body), who)
+    returning id into v;
+    return v;
+  end;
+
+  procedure drop_comment(p_id number) is
+  begin
+    update rv_comment set dropped_at = sysdate, dropped_by = who
+     where id = p_id and dropped_at is null and created_by = who;
+    if sql%rowcount = 0 then
+      fail(52, 'το σχόλιο ' || p_id || ' δεν υπάρχει ή δεν είναι δικό σου');
+    end if;
   end;
 
   procedure seen(p_what varchar2, p_ref_id number, p_action varchar2) is
