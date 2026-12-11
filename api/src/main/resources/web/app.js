@@ -241,7 +241,7 @@ async function diaryPage(params, live) {
         style: { 'grid-column': col, 'grid-row': `${from + 2} / span ${span}`, '--c': a.service_color || r.color },
         onclick: () => apptDialog(L, a) },
       el('b', {}, `${hm(a.starts_at)} ${a.last_name} ${a.first_name}`), el('br'),
-      a.service_name, a.status !== 'B' ? ' · ' + STATUS[a.status] : '', a.files ? ` · ${a.files} αρχ.` : ''));
+      a.service_name, a.status !== 'B' ? ' · ' + STATUS[a.status] : '', a.payment_id ? ' · €' : '', a.files ? ` · ${a.files} αρχ.` : ''));
     }
   });
   const cancelled = ag.rows.filter((a) => a.status === 'X');
@@ -337,13 +337,30 @@ function apptDialog(L, a) {
   res.value = String(a.resource_id);
   const force = el('input', { type: 'checkbox' });
   const note = el('textarea', { rows: 2 }, a.note || '');
+  // its payment: once, arrived or done; its amount the price of its service unless changed
+  const amount = el('input', { type: 'number', name: 'amount', min: '0.01', step: '0.01', class: 'w6', value: a.price == null ? '' : String(a.price) });
+  const method = el('select', { name: 'method' }, el('option', { value: 'CASH' }, 'Μετρητά'), el('option', { value: 'CARD' }, 'Κάρτα'));
+  const next = a.payment_id ? NEXT[a.status].filter((s) => s === 'D') : NEXT[a.status];
+  const paid = a.payment_id ? el('p', { class: 'paid' }, `Εισπράχθηκε ${money(a.paid)} € (${a.paid_method === 'CARD' ? 'κάρτα' : 'μετρητά'})`,
+    desk ? el('button', { type: 'button', class: 'link danger', onclick: act(async () => {
+      const reason = prompt('Ο λόγος της ακύρωσης της είσπραξης:');
+      if (reason === null) return;
+      await api(`payments/${a.payment_id}/cancel`, { reason });
+      done('Η είσπραξη ακυρώθηκε');
+    }) }, ' Ακύρωση είσπραξης') : null)
+    : desk && 'AD'.includes(a.status) ? el('div', { class: 'row pay' }, el('label', {}, 'Ποσό €', amount), el('label', {}, 'Τρόπος', method),
+      el('button', { type: 'button', class: 'primary', onclick: act(async () => {
+        await api(`appts/${a.id}/pay`, { amount: amount.value || null, method: method.value });
+        done(`Εισπράχθηκαν ${money(amount.value || a.price)} €: ${a.last_name}`);
+      }) }, 'Είσπραξη')) : null;
   const d = dialog(`${hm(a.starts_at)}–${hm(a.ends_at)} ${a.last_name} ${a.first_name}`, el('div', { class: 'stack' },
     el('p', {}, tag(a.status), ' ', a.service_name, ' · ', a.resource_name, ' · ', day(a.starts_at),
       a.phone ? el('span', {}, ' · ', el('a', { href: 'tel:' + a.phone }, a.phone)) : null),
     desk ? el('p', {}, el('a', { href: '#/client/' + a.client_id, onclick: () => d.close() }, 'Η καρτέλα του πελάτη'),
       may('DOCTOR') ? el('span', {}, ' · ', el('a', { href: `#/client/${a.client_id}?appt=${a.id}`, onclick: () => d.close() }, 'Αρχεία / αγωγή του ραντεβού')) : null,
       a.files ? ` (${a.files} αρχεία στο ραντεβού)` : '') : null,
-    desk && NEXT[a.status].length ? el('div', { class: 'buttons' }, NEXT[a.status].map((s) => el('button', {
+    paid,
+    desk && next.length ? el('div', { class: 'buttons' }, next.map((s) => el('button', {
       type: 'button', class: s === 'X' || s === 'N' ? 'danger' : (s === 'A' || s === 'D' ? 'primary' : null),
       onclick: act(async () => {
         let reason = null;

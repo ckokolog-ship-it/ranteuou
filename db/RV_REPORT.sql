@@ -11,6 +11,9 @@ select a.id, a.starts_at, a.ends_at, trunc(a.starts_at) day, a.status, a.note, a
        a.service_id, s.name service_name, s.color service_color, s.price,
        round((a.ends_at - a.starts_at) * 1440) minutes,
        (select count(*) from rv_file f where f.appt_id = a.id and f.status = 'R') files,
+       (select max(p.id) from rv_payment p where p.appt_id = a.id and p.cancelled_at is null) payment_id,
+       (select max(p.amount) from rv_payment p where p.appt_id = a.id and p.cancelled_at is null) paid,
+       (select max(p.method) from rv_payment p where p.appt_id = a.id and p.cancelled_at is null) paid_method,
        a.created_at, a.created_by, a.changed_at, a.changed_by
 from rv_appt a
 join rv_client c on c.id = a.client_id
@@ -52,3 +55,13 @@ select c.id client_id, c.last_name, c.first_name, c.phone, c.amka, c.active,
        (select count(*) from rv_appt a where a.client_id = c.id and a.status = 'D') visits,
        (select count(*) from rv_file f where f.client_id = c.id and f.status = 'R') files
 from rv_client c;
+
+-- the payments (for the book of income and expenses, its link RV): no client, only what was paid and for what
+create or replace view rv_payments as
+select p.id, p.appt_id, p.amount, p.method, p.paid_at, trunc(p.paid_at) paid_on, p.paid_by,
+       p.cancelled_at, p.cancel_reason, case when p.cancelled_at is null then 'P' else 'C' end status,
+       a.starts_at, s.name service_name, r.name resource_name
+from rv_payment p
+join rv_appt a on a.id = p.appt_id
+join rv_service s on s.id = a.service_id
+join rv_resource r on r.id = a.resource_id;

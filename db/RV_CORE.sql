@@ -11,6 +11,8 @@
 --   medication        add_med (a drug, its dose, how, from .. until), stop_med (the day, why), set_allergies
 --   comments          add_comment (on a ready file), drop_comment (by its writer: kept, not shown)
 --   who looked        seen (RV_ACCESS: every card and file a user saw, got or added)
+--   payments          pay (an appointment arrived or done: once, its price unless said, CASH or CARD), cancel_payment
+--                     (its reason); an appointment paid changes only from arrived to done
 
 -- a free time of a resource (free_slots)
 create type if not exists rv_slot as object (starts_at date, ends_at date);
@@ -58,6 +60,11 @@ create or replace package rv_core as
   procedure move(p_id number, p_starts_at date, p_resource_id number default null, p_force varchar2 default 'N');
   procedure set_status(p_id number, p_status varchar2, p_reason varchar2 default null);
   procedure set_note(p_id number, p_note varchar2);
+
+  -- its payment (RV-170: not arrived or done; RV-171: paid already; RV-172: no amount, or not above 0 -- its service
+  -- without a price; RV-173: CASH or CARD); its id. Cancelled (RV-174: none, or cancelled already; its reason)
+  function pay(p_appt_id number, p_amount number default null, p_method varchar2 default 'CASH') return number;
+  procedure cancel_payment(p_id number, p_reason varchar2);
 
   -- the free times of a resource in a day for a service (every SLOT_MIN minutes, 15); today: from now on
   function free_slots(p_resource_id number, p_day date, p_service_id number) return rv_slots pipelined;
@@ -412,6 +419,7 @@ create or replace package body rv_core as
 
   procedure set_status(p_id number, p_status varchar2, p_reason varchar2 default null) is
     s varchar2(1);
+    n number;
     t varchar2(1) := upper(p_status);
   begin
     begin
@@ -427,6 +435,10 @@ create or replace package body rv_core as
     end if;
     if t = 'X' and trim(p_reason) is null then
       fail(29, 'η ακύρωση θέλει αιτία');
+    end if;
+    select count(*) into n from rv_payment where appt_id = p_id and cancelled_at is null;
+    if n > 0 and not (s = 'A' and t = 'D') then
+      fail(75, 'το ραντεβού έχει εισπραχθεί: ακύρωσε πρώτα την είσπραξη');
     end if;
     update rv_appt set status = t, cancel_reason = case when t = 'X' then trim(p_reason) end,
            changed_at = sysdate, changed_by = who
@@ -669,6 +681,56 @@ create or replace package body rv_core as
     end if;
     insert into rv_access (username, what, ref_id, action, client_id)
     values (who, upper(p_what), p_ref_id, upper(p_action), c);
+  end;
+
+  function pay(p_appt_id number, p_amount number default null, p_method varchar2 default 'CASH') return number is
+    s varchar2(1);
+    price number;
+    n number;
+    m varchar2(40) := upper(substr(trim(nvl(p_method, 'CASH')), 1, 40));
+    v number;
+  begin
+    begin
+      select a.status, v.price into s, price from rv_appt a join rv_service v on v.id = a.service_id
+       where a.id = p_appt_id for update of a.status;
+    exception
+      when no_data_found then fail(27, 'δεν υπάρχει ραντεβού ' || p_appt_id);
+    end;
+    if s not in ('A', 'D') then
+      fail(70, 'εισπράττεται μόνο ραντεβού που ήρθε ή ολοκληρώθηκε');
+    end if;
+    select count(*) into n from rv_payment where appt_id = p_appt_id and cancelled_at is null;
+    if n > 0 then
+      fail(71, 'το ραντεβού έχει ήδη εισπραχθεί');
+    end if;
+    if nvl(p_amount, price) is null or nvl(p_amount, price) <= 0 then
+      fail(72, 'το ποσό πρέπει να είναι πάνω από 0 (η υπηρεσία δεν έχει τιμή: γράψε το ποσό)');
+    end if;
+    if m not in ('CASH', 'CARD') then
+      fail(73, 'τρόπος πληρωμής: μετρητά (CASH) ή κάρτα (CARD)');
+    end if;
+    insert into rv_payment (appt_id, amount, method, paid_by)
+    values (p_appt_id, round(nvl(p_amount, price), 2), m, who)
+    returning id into v;
+    return v;
+  end;
+
+  procedure cancel_payment(p_id number, p_reason varchar2) is
+    c date;
+  begin
+    begin
+      select cancelled_at into c from rv_payment where id = p_id for update;
+    exception
+      when no_data_found then fail(74, 'δεν υπάρχει είσπραξη ' || p_id);
+    end;
+    if c is not null then
+      fail(74, 'η είσπραξη έχει ήδη ακυρωθεί');
+    end if;
+    if trim(p_reason) is null then
+      fail(74, 'η ακύρωση μιας είσπραξης θέλει αιτία');
+    end if;
+    update rv_payment set cancelled_at = sysdate, cancelled_by = who, cancel_reason = substr(trim(p_reason), 1, 200)
+     where id = p_id;
   end;
 end rv_core;
 /

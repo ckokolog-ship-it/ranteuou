@@ -45,6 +45,9 @@ import java.util.regex.Pattern;
  *   GET  /api/slots?resource_id&day&service_id               the free times                          (DESK)
  *   POST /api/appts {client_id, resource_id, service_id, starts_at, note, force}                      (DESK)
  *   POST /api/appts/{id}/move {starts_at, resource_id, force}  /status {status, reason}  /note {note}  (DESK)
+ *   POST /api/appts/{id}/pay {amount, method CASH|CARD}  POST /api/payments/{id}/cancel {reason}      (DESK)
+ *   GET  /api/payments?from&to           paid or cancelled in those days, no client: the book of income and
+ *                                        expenses (its link RV) reads them                            (VIEW)
  *   GET  /api/clients?q                  POST /api/clients {last_name, first_name, phone, email, birth_date, amka, note}
  *   GET  /api/clients/{id}               its card, appointments, files (DOCTOR), who looked (ADMIN)   (DESK)
  *   POST /api/clients/{id} {same}        POST /api/clients/{id}/active {active}                        (DESK)
@@ -240,7 +243,7 @@ final class Api {
     private static final String AGENDA = """
             select id, starts_at, ends_at, status, note, cancel_reason, client_id, last_name, first_name, phone, amka,
                    resource_id, resource_name, resource_color, service_id, service_name, service_color, minutes, files,
-                   created_by, changed_by
+                   price, payment_id, paid, paid_method, created_by, changed_by
             from rv_agenda
             """;
 
@@ -281,6 +284,21 @@ final class Api {
                 out.put("off", Db.rows(c, """
                         select id, resource_id, day_from, day_to, reason from rv_off
                          where day_to >= ? and day_from <= ? order by day_from""", from, to));
+                return out;
+            }
+            case "payments" -> {
+                LocalDate from = Http.date(q, "from", LocalDate.now());
+                LocalDate to = Http.date(q, "to", from);
+                if (to.isBefore(from) || to.isAfter(from.plusDays(800))) {
+                    throw new Http.Fail(400, "bad_range", "έως 800 ημέρες");
+                }
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("rows", Db.rows(c, """
+                        select id, appt_id, amount, method, paid_at, paid_on, status, cancelled_at, cancel_reason,
+                               starts_at, service_name, resource_name
+                        from rv_payments
+                        where paid_at >= ? and paid_at < ? + 1 or cancelled_at >= ? and cancelled_at < ? + 1
+                        order by id""", from, to, from, to));
                 return out;
             }
             case "slots" -> {
@@ -380,9 +398,20 @@ final class Api {
                     case "status" -> Db.exec(c, "begin rv_core.set_status(?, ?, ?); end;", id,
                             Http.text(in, "status", true), Http.text(in, "reason", false));
                     case "note" -> Db.exec(c, "begin rv_core.set_note(?, ?); end;", id, Http.text(in, "note", false));
+                    case "pay" -> callId(c, "rv_core.pay(?, ?, ?)", id, Http.decimal(in, "amount", null),
+                            Http.text(in, "method", false));
                     default -> throw new Http.Fail(404, "not_found", "no such endpoint");
                 }
                 return appt(c, id);
+            }
+            case "payments" -> {
+                need(u, "DESK");
+                if (p.length != 3 || !"cancel".equals(p[2])) {
+                    throw new Http.Fail(404, "not_found", "no such endpoint");
+                }
+                long id = Http.id(p[1]);
+                Db.exec(c, "begin rv_core.cancel_payment(?, ?); end;", id, Http.text(in, "reason", false));
+                return appt(c, ((Number) Db.rows(c, "select appt_id from rv_payment where id = ?", id).get(0).get("appt_id")).longValue());
             }
             case "clients" -> {
                 need(u, "DESK");
