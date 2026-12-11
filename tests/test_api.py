@@ -60,6 +60,8 @@ def clean(cur):
     cur.execute("delete from rv_ticket where username like 'tst\\_%' escape '\\'")
     cur.execute("delete from rv_comment where file_id in (select f.id from rv_file f join rv_client c on c.id = f.client_id "
                 "where c.last_name like :l)", l=like)
+    cur.execute("delete from rv_payment where appt_id in (select a.id from rv_appt a join rv_resource r on r.id = a.resource_id "
+                "join rv_client c on c.id = a.client_id where r.name like :l or c.last_name like :l)", l=like)
     for t in ('rv_access', 'rv_med', 'rv_file', 'rv_appt'):
         cur.execute(f"delete from {t} where client_id in (select id from rv_client where last_name like :l)", l=like)
     cur.execute("delete from rv_appt where resource_id in (select id from rv_resource where name like :l)", l=like)
@@ -257,6 +259,42 @@ def test_book_move_status(env, tok, place):
     assert s == 200 and len(r['rows']) == 2 and 'phone' not in r['rows'][0] and 'note' not in r['rows'][0]
     assert call(env, f'agenda?from={day}&to=2099-12-31', token=d)[0] == 400
     assert call(env, 'slots?resource_id=1', token=tok['tst_vw'])[0] == 403
+
+
+def test_a_payment(env, tok, place):
+    # paid once when arrived (the price of the service unless said), for VIEW only what and how much (no client);
+    # cancelled with a reason: in the days of its cancel too, and then paid again
+    d = tok['tst_desk']
+    c = new_client(env, tok, 'Ζήτα')
+    day = MON.isoformat()
+    s, a = call(env, 'appts', {'client_id': c['id'], 'resource_id': place['doc'], 'service_id': place['svc'],
+                               'starts_at': day + 'T12:00'}, d)
+    assert s == 200 and a['payment_id'] is None
+    s, r = call(env, f'appts/{a["id"]}/pay', {}, d)
+    assert s == 400 and r['error'] == 'RV-170'                    # (not arrived)
+    call(env, f'appts/{a["id"]}/status', {'status': 'A'}, d)
+    s, r = call(env, f'appts/{a["id"]}/pay', {'method': 'CARD'}, d)
+    assert s == 200 and r['paid'] == r['price'] and r['paid_method'] == 'CARD' and r['payment_id']
+    s, r2 = call(env, f'appts/{a["id"]}/pay', {'amount': 10}, d)
+    assert s == 400 and r2['error'] == 'RV-171'
+    s, r2 = call(env, f'appts/{a["id"]}/status', {'status': 'B'}, d)
+    assert s == 400 and r2['error'] == 'RV-175'                   # (paid: not back)
+    assert call(env, f'appts/{a["id"]}/pay', {}, tok['tst_vw'])[0] == 403
+    s, p = call(env, f'payments?from={day}&to={day}', token=tok['tst_vw'])
+    assert s == 200
+    s, p = call(env, 'payments', token=tok['tst_vw'])            # (paid today, for an appointment of then)
+    mine = [x for x in p['rows'] if x['appt_id'] == a['id']]
+    assert len(mine) == 1 and mine[0]['status'] == 'P' and mine[0]['amount'] == r['price'] and mine[0]['method'] == 'CARD'
+    assert 'last_name' not in mine[0] and 'client_id' not in mine[0] and mine[0]['service_name']
+    s, r2 = call(env, f'payments/{r["payment_id"]}/cancel', {}, d)
+    assert s == 400 and r2['error'] == 'RV-174'                   # (its reason)
+    s, r2 = call(env, f'payments/{r["payment_id"]}/cancel', {'reason': 'λάθος ποσό'}, d)
+    assert s == 200 and r2['payment_id'] is None
+    s, p = call(env, 'payments', token=tok['tst_vw'])
+    assert [x['status'] for x in p['rows'] if x['appt_id'] == a['id']] == ['C']
+    s, r2 = call(env, f'appts/{a["id"]}/pay', {'amount': 35.5}, d)
+    assert s == 200 and r2['paid'] == 35.5 and r2['paid_method'] == 'CASH'
+    assert call(env, 'payments?from=2020-01-01&to=2099-12-31', token=d)[0] == 400
 
 
 def test_setup(env, tok, place):

@@ -95,11 +95,27 @@ const errors = [];
   await page.click('dialog button:has-text("Επιβεβαίωση")');
   await page.waitForSelector('.diary .appt.sC');
   ok(true, 'confirmed');
+  // arrived, then paid: its price, cash; a mark on the diary, the payment in the appointment
+  await page.click('.diary .appt');
+  await page.waitForSelector('dialog[open]');
+  await page.click('dialog button:has-text("Ήρθε")');
+  await page.waitForSelector('.diary .appt.sA');
+  await page.click('.diary .appt');
+  await page.waitForSelector('dialog[open] .pay input[name=amount]');
+  ok(Number(await page.inputValue('dialog[open] .pay input[name=amount]')) > 0, 'the payment: the price of the service');
+  await page.click('dialog[open] .pay button:has-text("Είσπραξη")');
+  await page.waitForFunction(() => document.querySelector('.diary .appt.sA').textContent.includes('€'));
+  await page.click('.diary .appt');
+  await page.waitForSelector('dialog[open] .paid');
+  ok((await page.textContent('dialog[open] .paid')).includes('Εισπράχθηκε'), 'paid: in the appointment');
+  ok(!(await page.textContent('dialog[open]')).includes('Πίσω σε κλεισμένο'), 'paid: not back to booked');
+  await shot(page, 'paid');
+  await page.keyboard.press('Escape');
   await page.goto(`${BASE}/web/index.html#/clients?q=${PHONE}`);
   await page.waitForSelector('main table a');
   await page.click('main table a');
   await page.waitForSelector('main h2');
-  ok((await page.textContent('main')).includes('Επιβεβαιώθηκε'), 'the card: its appointment');
+  ok((await page.textContent('main')).includes('Ήρθε'), 'the card: its appointment');
   ok(!(await page.textContent('main')).includes('Αρχεία ('), 'DESK: no files');
   await noStray(page, 'the card');
 

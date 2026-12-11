@@ -79,7 +79,7 @@ def test_installed(cur):
     cur.execute("select count(*) from user_objects where status <> 'VALID'")
     assert cur.fetchone()[0] == 0
     cur.execute("select count(*) from user_tables where table_name like 'RV\\_%' escape '\\'")
-    assert cur.fetchone()[0] == 14
+    assert cur.fetchone()[0] == 15
     cur.execute("select securefile from user_lobs where table_name = 'RV_FILE' and column_name = 'CONTENT'")
     assert cur.fetchone()[0] == 'YES'
     cur.execute("select name, value from rv_setting order by name")
@@ -418,3 +418,33 @@ def test_users(cur):
     setu('dr.test', 'Γιατρός (lab)', 'DOCTOR', 'N')                # out: his sessions closed
     with pytest.raises(oracledb.DatabaseError, match='RV-142'):
         cur.callproc('rv_auth.check_session', ['a' * 64, user, role])
+
+
+def test_payments(cur, setup):
+    a = book(cur, setup, 'c1', at(MON, 10))
+    err(cur, 'RV-170', fn, 'pay', int, a)                        # booked: not yet
+    proc(cur, 'set_status', a, 'A')
+    err(cur, 'RV-173', fn, 'pay', int, a, None, 'CHEQUE')
+    err(cur, 'RV-172', fn, 'pay', int, a, 0)
+    p = fn(cur, 'pay', int, a)                                   # the price of its service: 50, cash
+    cur.execute('select amount, method, cancelled_at from rv_payment where id = :1', [p])
+    assert cur.fetchone() == (50, 'CASH', None)
+    err(cur, 'RV-171', fn, 'pay', int, a, 20)
+    err(cur, 'RV-175', proc, 'set_status', a, 'B')               # paid: only on to done
+    proc(cur, 'set_status', a, 'D')
+    cur.execute('select payment_id, paid, paid_method from rv_agenda where id = :1', [a])
+    assert cur.fetchone() == (p, 50, 'CASH')
+    err(cur, 'RV-174', proc, 'cancel_payment', p, ' ')
+    proc(cur, 'cancel_payment', p, 'λάθος')
+    err(cur, 'RV-174', proc, 'cancel_payment', p, 'ξανά')
+    cur.execute('select status, cancel_reason from rv_payments where id = :1', [p])
+    assert cur.fetchone() == ('C', 'λάθος')
+    q = fn(cur, 'pay', int, a, 42.5, 'card')
+    cur.execute('select payment_id, paid, paid_method from rv_agenda where id = :1', [a])
+    assert cur.fetchone() == (q, 42.5, 'CARD')
+    # a service without a price: its amount said
+    free = fn(cur, 'set_service', int, None, 'Χωρίς τιμή (lab)', 30)
+    b = fn(cur, 'book', int, setup['c2'], setup['doc'], free, at(MON, 11))
+    proc(cur, 'set_status', b, 'A')
+    err(cur, 'RV-172', fn, 'pay', int, b)
+    fn(cur, 'pay', int, b, 15)
