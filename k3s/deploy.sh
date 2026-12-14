@@ -6,11 +6,15 @@
 #
 #   sudo ./deploy.sh <tag>                   apply, and wait for the rollout
 #   sudo ./deploy.sh <tag> --password        the password of RV asked again too
+#   sudo ./deploy.sh <tag> --remind          the passwords of the reminders asked (the Secret rv-remind: of the SMS
+#                                            gateway of the phone, of the email; Enter: as it is)
 #   sudo ./deploy.sh --status                the pods (on which node), the service
 #   sudo ./deploy.sh --undo                  back to the version before
 #   sudo ./deploy.sh --delete                rv-api out of the cluster (the namespace; the database stays)
 #
 # The database: RV_DB_URL; by default the service rv_rw of Data Guard (RVPDB of the CDB BANK) on db1, db2, db3, dbdr.
+# The reminders sent by the lab only (every 5 minutes); on appdr not (0), unless the DR site is the one in use (the
+# lab lost): RV_REMIND_MINUTES=5 ./deploy.sh <tag> there, as root.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 MEMBERS='(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.178.221)(PORT=1521))(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.178.222)(PORT=1521))(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.178.223)(PORT=1521))(ADDRESS=(PROTOCOL=TCP)(HOST=192.168.182.221)(PORT=1521))'
@@ -25,6 +29,10 @@ K="/usr/local/bin/k3s kubectl"
 [ -x /usr/local/bin/k3s ] || K=kubectl
 N=rv
 die() { echo "== $*" >&2; exit 1; }
+REMIND_MINUTES=5
+[ "$(hostname -s)" = appdr ] && REMIND_MINUTES=0
+REMIND_MINUTES=${RV_REMIND_MINUTES:-$REMIND_MINUTES}
+[[ $REMIND_MINUTES =~ ^[0-9]{1,4}$ ]] || die "RV_REMIND_MINUTES: minutes (0: none)"
 status() {
   $K -n $N get pods -o wide
   $K -n $N get svc rv-api
@@ -37,7 +45,7 @@ case ${1:-} in
     read -rp "Το rv-api έξω από το cluster (namespace $N); (ναι/όχι) " ok
     [ "$ok" = ναι ] || [ "$ok" = nai ] || exit 1
     $K delete namespace $N; exit 0 ;;
-  ''|-h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+  ''|-h|--help) sed -n '2,18p' "$0"; exit 0 ;;
 esac
 TAG=$1
 [[ $TAG =~ ^[0-9a-f]{4,40}$ ]] || die "the tag: the commit that ship.sh wrote (e.g. 1a2b3c4)"
@@ -56,6 +64,23 @@ if [ "${2:-}" = --password ] || ! $K -n $N get secret rv-db >/dev/null 2>&1; the
   $K -n $N rollout restart deploy/rv-api >/dev/null 2>&1 || true
 fi
 
-sed -e "s#@TAG@#$TAG#g" -e "s#@DB_URL@#$DB_URL#g" "$HERE/rv-api.yaml" | $K apply -f -
+# the passwords of the reminders: in the Secret rv-remind (sms, smtp), never in the database or a file; asked with
+# --remind (Enter: the one it has). Built here as YAML with base64, to kubectl on stdin: not in an argument
+if [ "${2:-}" = --remind ]; then
+  old() { $K -n $N get secret rv-remind -o "jsonpath={.data.$1}" 2>/dev/null || true; }
+  read -rsp "Ο κωδικός του SMS Gateway (του κινητού· Enter: όπως είναι): " P1; echo
+  read -rsp "Ο κωδικός του email (SMTP· Enter: όπως είναι): " P2; echo
+  B1=$(old sms); B2=$(old smtp)
+  [ -z "$P1" ] || B1=$(printf '%s' "$P1" | base64 -w0)
+  [ -z "$P2" ] || B2=$(printf '%s' "$P2" | base64 -w0)
+  unset P1 P2
+  printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: rv-remind\n  namespace: %s\ntype: Opaque\ndata:\n  sms: "%s"\n  smtp: "%s"\n' \
+    "$N" "$B1" "$B2" | $K apply -f - >/dev/null
+  unset B1 B2
+  echo "== the Secret rv-remind"
+  $K -n $N rollout restart deploy/rv-api >/dev/null 2>&1 || true
+fi
+
+sed -e "s#@TAG@#$TAG#g" -e "s#@DB_URL@#$DB_URL#g" -e "s#@REMIND_MINUTES@#$REMIND_MINUTES#g" "$HERE/rv-api.yaml" | $K apply -f -
 $K -n $N rollout status deploy/rv-api --timeout=300s
 status

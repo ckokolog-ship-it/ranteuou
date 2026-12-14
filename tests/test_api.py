@@ -23,6 +23,7 @@ import urllib.request
 import pytest
 
 from fake_bank import FakeBank
+from fake_remind import FakeSms, FakeSmtp
 
 oracledb = pytest.importorskip('oracledb')
 
@@ -60,6 +61,8 @@ def clean(cur):
     cur.execute("delete from rv_ticket where username like 'tst\\_%' escape '\\'")
     cur.execute("delete from rv_comment where file_id in (select f.id from rv_file f join rv_client c on c.id = f.client_id "
                 "where c.last_name like :l)", l=like)
+    cur.execute("delete from rv_remind where appt_id in (select a.id from rv_appt a join rv_resource r on r.id = a.resource_id "
+                "join rv_client c on c.id = a.client_id where r.name like :l or c.last_name like :l)", l=like)
     cur.execute("delete from rv_payment where appt_id in (select a.id from rv_appt a join rv_resource r on r.id = a.resource_id "
                 "join rv_client c on c.id = a.client_id where r.name like :l or c.last_name like :l)", l=like)
     for t in ('rv_access', 'rv_med', 'rv_file', 'rv_appt'):
@@ -87,7 +90,8 @@ def env():
     pw, where = rest.rsplit('@', 1)
     port = free_port()
     e = dict(os.environ, RV_API_PORT=str(port), RV_API_BIND='127.0.0.1', RV_DB_URL='jdbc:oracle:thin:@//' + where,
-             RV_DB_USER=user, RV_DB_PASSWORD=pw, RV_BANK_URL=bank.url)
+             RV_DB_USER=user, RV_DB_PASSWORD=pw, RV_BANK_URL=bank.url,
+             RV_REMIND_MINUTES='0', RV_SMS_PASSWORD='sms-pw', RV_SMTP_PASSWORD='smtp-pw')
     log = open(os.path.join(HERE, '..', 'api', 'target', 'rv-api-test.log'), 'wb')     # (what the service said)
     proc = subprocess.Popen(['java', '-jar', JAR], env=e, stdout=log, stderr=subprocess.STDOUT)
     base = 'http://127.0.0.1:%d' % port
@@ -295,6 +299,102 @@ def test_a_payment(env, tok, place):
     s, r2 = call(env, f'appts/{a["id"]}/pay', {'amount': 35.5}, d)
     assert s == 200 and r2['paid'] == 35.5 and r2['paid_method'] == 'CASH'
     assert call(env, 'payments?from=2020-01-01&to=2099-12-31', token=d)[0] == 400
+
+
+REMIND_SETTINGS = ('REMIND_ON', 'REMIND_HOUR', 'REMIND_TEXT', 'REMIND_CLINIC', 'REMIND_PHONE', 'SMS_URL', 'SMS_USER',
+                   'SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURITY', 'SMTP_USER', 'SMTP_FROM')
+
+
+def test_reminders(env, tok, place):
+    # the day before, to a client who agreed: one SMS (a mobile, +30) and one email, once, whichever replica runs;
+    # again when moved to another time; a failure kept with its error; the settings only by ADMIN
+    a, d = tok['tst_adm'], tok['tst_desk']
+    cur = env['db'].cursor()
+    cur.execute("select name, value from rv_setting where name in (%s)" % ','.join("'%s'" % n for n in REMIND_SETTINGS))
+    before = dict(cur.fetchall())
+    sms, smtp = FakeSms(), FakeSmtp()
+    try:
+        s, r = call(env, 'settings', {'REMIND_HOUR': '25'}, a)
+        assert s == 400 and r['error'] == 'RV-191'
+        assert call(env, 'settings', {'SMTP_SECURITY': 'TLS'}, a)[1]['error'] == 'RV-191'
+        assert call(env, 'settings', {'REMIND_ON': 'Y'}, d)[0] == 403
+        s, r = call(env, 'settings', {'REMIND_ON': 'Y', 'REMIND_HOUR': '0', 'REMIND_TEXT': '', 'REMIND_CLINIC': 'Ιατρείο (lab)',
+                                      'REMIND_PHONE': '2100000000', 'SMS_URL': sms.url, 'SMS_USER': 'gw',
+                                      'SMTP_HOST': '127.0.0.1', 'SMTP_PORT': str(smtp.port), 'SMTP_SECURITY': 'NONE',
+                                      'SMTP_USER': 'mailer', 'SMTP_FROM': 'clinic@example.org'}, a)
+        assert s == 200, r
+        yes = new_client(env, tok, 'Ωμέγα', phone='69 1234 5678', email='omega@example.org', remind='Y')
+        assert yes['remind'] == 'Y'
+        no = new_client(env, tok, 'Ψι', phone='6911111111', email='psi@example.org')
+        land = new_client(env, tok, 'Χι', phone='2101234567', remind='Y')     # (a landline: no SMS, no email)
+        assert no['remind'] == 'N'
+        assert call(env, f'clients/{no["id"]}', dict(no, remind='X'), d)[1]['error'] == 'RV-176'
+        tomorrow = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+        ids = {}
+        for c, t in ((yes, '07:00'), (no, '07:30'), (land, '08:00')):
+            s, ap = call(env, 'appts', {'client_id': c['id'], 'resource_id': place['doc'], 'service_id': place['svc'],
+                                        'starts_at': tomorrow + 'T' + t, 'force': True}, d)
+            assert s == 200, ap
+            ids[c['first_name']] = ap['id']
+        assert call(env, 'reminders/run', {}, d)[0] == 403
+
+        # two at once (the two replicas): each reminder once
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(2) as ex:
+            got = [f.result() for f in [ex.submit(call, env, 'reminders/run', {}, a) for _ in range(2)]]
+        assert all(g[0] == 200 for g in got), got
+        assert sum(g[1]['sent'] for g in got) == 2 and sum(g[1]['failed'] for g in got) == 0
+        assert len(sms.sent) == 1 and len(smtp.sent) == 1
+        m = sms.sent[0]
+        assert m['path'] == '/message' and m['phoneNumbers'] == ['+306912345678'] and m['auth'] == 'gw:sms-pw'
+        assert 'Ιατρείο (lab)' in m['message'] and '07:00' in m['message'] and '2100000000' in m['message']
+        e = smtp.sent[0]
+        assert e['to'] == 'omega@example.org' and e['from'] == 'clinic@example.org' and e['auth'] == ('mailer', 'smtp-pw')
+        assert '07:00' in e['subject'] and 'υπενθύμιση' in e['text']
+        assert call(env, 'reminders/run', {}, a)[1]['sent'] == 0           # (sent already)
+        s, ag = call(env, f'agenda?from={tomorrow}', token=d)
+        mine = {x['id']: x for x in ag['rows']}
+        assert mine[ids['Ωμέγα']]['reminded'] == 'EMAIL,SMS' and mine[ids['Ψι']]['reminded'] is None
+        assert mine[ids['Χι']]['reminded'] is None
+
+        # moved: told again, the new time; the phone fails: kept, with its error
+        sms.status = 500
+        s, ap = call(env, f'appts/{ids["Ωμέγα"]}/move', {'starts_at': tomorrow + 'T09:00', 'force': True}, d)
+        assert s == 200 and ap['reminded'] is None
+        r = call(env, 'reminders/run', {}, a)[1]
+        assert r['sent'] == 1 and r['failed'] == 1 and '09:00' in smtp.sent[-1]['subject']
+        s, rem = call(env, 'reminders', token=d)
+        assert s == 200 and rem['on'] and rem['sms'] and rem['email'] and rem['sms_password'] and rem['smtp_password']
+        rows = [x for x in rem['rows'] if x['appt_id'] == ids['Ωμέγα']]
+        by = {x['channel']: x for x in rows}
+        assert by['SMS']['status'] == 'F' and 'HTTP 500' in by['SMS']['error'] and by['EMAIL']['status'] == 'S'
+        assert 'password' not in json.dumps(rem).replace('sms_password', '').replace('smtp_password', '')
+        assert call(env, 'reminders/run', {}, a)[1]['failed'] == 0          # (not again at once: 10 minutes)
+
+        # a try from the page of the settings
+        sms.status = 202
+        s, r = call(env, 'reminders/test', {'channel': 'SMS', 'to': '6900000001'}, a)
+        assert s == 200 and sms.sent[-1]['phoneNumbers'] == ['+306900000001']
+        assert call(env, 'reminders/test', {'channel': 'SMS', 'to': '2100000000'}, a)[0] == 400
+        s, r = call(env, 'reminders/test', {'channel': 'EMAIL', 'to': 'desk@example.org'}, a)
+        assert s == 200 and smtp.sent[-1]['to'] == 'desk@example.org'
+        assert call(env, 'reminders/test', {'channel': 'SMS', 'to': '6900000001'}, d)[0] == 403
+        call(env, 'settings', {'SMTP_PORT': '1'}, a)                        # (nobody there)
+        s, r = call(env, 'reminders/test', {'channel': 'EMAIL', 'to': 'desk@example.org'}, a)
+        assert s == 502 and r['error'] == 'not_sent'
+
+        call(env, 'settings', {'REMIND_ON': 'N'}, a)                        # off: nothing
+        call(env, f'appts/{ids["Ωμέγα"]}/move', {'starts_at': tomorrow + 'T10:00', 'force': True}, d)
+        assert call(env, 'reminders/run', {}, a)[1] == {'sent': 0, 'failed': 0, 'skipped': 0}
+    finally:
+        sms.close()
+        smtp.close()
+        for n in REMIND_SETTINGS:
+            if n in before:
+                cur.execute("update rv_setting set value = :v where name = :n", v=before[n], n=n)
+            else:
+                cur.execute("delete from rv_setting where name = :n", n=n)
+        env['db'].commit()
 
 
 def test_setup(env, tok, place):

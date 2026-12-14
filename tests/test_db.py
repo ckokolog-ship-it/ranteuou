@@ -79,11 +79,12 @@ def test_installed(cur):
     cur.execute("select count(*) from user_objects where status <> 'VALID'")
     assert cur.fetchone()[0] == 0
     cur.execute("select count(*) from user_tables where table_name like 'RV\\_%' escape '\\'")
-    assert cur.fetchone()[0] == 15
+    assert cur.fetchone()[0] == 16
     cur.execute("select securefile from user_lobs where table_name = 'RV_FILE' and column_name = 'CONTENT'")
     assert cur.fetchone()[0] == 'YES'
     cur.execute("select name, value from rv_setting order by name")
-    assert dict(cur.fetchall()) == {'MAX_FILE_MB': '2048', 'SLOT_MIN': '15', 'UPLOAD_HOURS': '24'}
+    assert dict(cur.fetchall()) == {'MAX_FILE_MB': '2048', 'SLOT_MIN': '15', 'UPLOAD_HOURS': '24', 'REMIND_ON': 'N',
+                                    'REMIND_HOUR': '18', 'SMTP_PORT': '587', 'SMTP_SECURITY': 'STARTTLS'}
 
 
 def test_demo(cur):
@@ -448,3 +449,44 @@ def test_payments(cur, setup):
     proc(cur, 'set_status', b, 'A')
     err(cur, 'RV-172', fn, 'pay', int, b)
     fn(cur, 'pay', int, b, 15)
+
+
+def test_reminders_taken_once(cur, setup):
+    # who agreed; tomorrow, from REMIND_HOUR; taken once (the other replica: null); moved: again; failed: again after
+    # 10 minutes, at most 3 times
+    err(cur, 'RV-176', proc, 'set_client_remind', setup['c1'], 'X')
+    proc(cur, 'set_client_remind', setup['c1'], 'Y')
+    proc(cur, 'set_setting', 'REMIND_HOUR', '0')
+    err(cur, 'RV-191', proc, 'set_setting', 'REMIND_HOUR', '24')
+    err(cur, 'RV-191', proc, 'set_setting', 'SMS_URL', 'ftp://x')
+    tomorrow = datetime.date.today() + datetime.timedelta(days=1)
+    a = book(cur, setup, 'c1', at(tomorrow, 7), p_force='Y')
+    later = book(cur, setup, 'c1', at(tomorrow + datetime.timedelta(days=1), 7), p_force='Y')     # (the day after: not yet)
+    cur.execute("select appt_id, channel, sent_to from rv_remind_due where appt_id in (:1, :2)", [a, later])
+    assert cur.fetchall() == [(a, 'SMS', '6900000101')]                                       # (no email)
+    err(cur, 'RV-177', fn, 'remind_take', int, a, 'FAX', 'x')
+    m = fn(cur, 'remind_take', int, a, 'SMS', '+306900000101')
+    assert m and fn(cur, 'remind_take', int, a, 'SMS', '+306900000101') is None
+    cur.execute("select count(*) from rv_remind_due where appt_id = :1", [a])
+    assert cur.fetchone()[0] == 0                                                              # (being sent)
+    proc(cur, 'remind_done', m, 'Y')
+    cur.execute("select reminded from rv_agenda where id = :1", [a])
+    assert cur.fetchone()[0] == 'SMS'
+    proc(cur, 'move', a, at(tomorrow, 8), p_force='Y')
+    cur.execute("select reminded from rv_agenda where id = :1", [a])
+    assert cur.fetchone()[0] is None
+    assert fn(cur, 'remind_take', int, a, 'SMS', '+306900000101') == m                        # (the new time)
+    proc(cur, 'remind_done', m, 'N', 'HTTP 500')
+    assert fn(cur, 'remind_take', int, a, 'SMS', '+306900000101') is None                    # (not at once)
+    for tries in (1, 2):
+        cur.execute("update rv_remind set taken_at = sysdate - 1 / 24 where id = :1", [m])
+        assert fn(cur, 'remind_take', int, a, 'SMS', '+306900000101') == m
+        proc(cur, 'remind_done', m, 'N', 'HTTP 500')
+    cur.execute("update rv_remind set taken_at = sysdate - 1 / 24 where id = :1", [m])
+    assert fn(cur, 'remind_take', int, a, 'SMS', '+306900000101') is None                    # (3 times: enough)
+    cur.execute("select status, tries, error from rv_reminders where id = :1", [m])
+    assert cur.fetchone() == ('F', 3, 'HTTP 500')
+    proc(cur, 'set_client_remind', setup['c1'], 'N')
+    proc(cur, 'move', a, at(tomorrow, 9), p_force='Y')
+    cur.execute("select count(*) from rv_remind_due where appt_id = :1", [a])
+    assert cur.fetchone()[0] == 0                                                              # (no longer agrees)

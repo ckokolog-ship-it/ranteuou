@@ -116,6 +116,7 @@ function logout(ask) {
 const MENU = [
   ['#/diary', 'Ημερολόγιο', 'VIEW'],
   ['#/clients', 'Πελάτες', 'DESK'],
+  ['#/reminders', 'Υπενθυμίσεις', 'DESK'],
   ['#/setup', 'Ρυθμίσεις', 'ADMIN'],
   ['#/users', 'Χρήστες', 'ADMIN'],
 ];
@@ -360,6 +361,7 @@ function apptDialog(L, a) {
       may('DOCTOR') ? el('span', {}, ' · ', el('a', { href: `#/client/${a.client_id}?appt=${a.id}`, onclick: () => d.close() }, 'Αρχεία / αγωγή του ραντεβού')) : null,
       a.files ? ` (${a.files} αρχεία στο ραντεβού)` : '') : null,
     paid,
+    a.reminded ? el('p', { class: 'muted reminded' }, 'Στάλθηκε υπενθύμιση: ', a.reminded.split(',').map((x) => (x === 'SMS' ? 'SMS' : 'email')).join(', ')) : null,
     desk && next.length ? el('div', { class: 'buttons' }, next.map((s) => el('button', {
       type: 'button', class: s === 'X' || s === 'N' ? 'danger' : (s === 'A' || s === 'D' ? 'primary' : null),
       onclick: act(async () => {
@@ -407,6 +409,7 @@ async function clientsPage(params, live) {
 
 // a client: new, or corrected
 function clientDialog(c) {
+  const remind = el('input', { type: 'checkbox', name: 'remind_box', checked: !!c && c.remind === 'Y' });
   const f = (name, label, type) => el('label', {}, label, el('input', { name, type: type || 'text', value: c ? c[name] || '' : '' }));
   const msg = el('p', { class: 'neg', role: 'alert' });
   const form = el('form', {
@@ -414,6 +417,8 @@ function clientDialog(c) {
       ev.preventDefault();
       msg.textContent = '';
       const body = Object.fromEntries(new FormData(form));
+      body.remind = remind.checked ? 'Y' : 'N';
+      delete body.remind_box;
       try {
         const out = await api(c ? 'clients/' + c.id : 'clients', body);
         d.close();
@@ -423,6 +428,7 @@ function clientDialog(c) {
     },
   }, el('div', { class: 'grid2' }, f('last_name', 'Επώνυμο'), f('first_name', 'Όνομα'), f('phone', 'Τηλέφωνο', 'tel'),
     f('email', 'Email', 'email'), f('birth_date', 'Ημερομηνία γέννησης', 'date'), f('amka', 'ΑΜΚΑ')),
+  el('label', { class: 'row' }, el('span', {}, remind, ' Συμφωνεί να παίρνει υπενθύμιση την προηγούμενη μέρα (SMS στο κινητό, email)')),
   el('label', {}, 'Σημείωση', el('textarea', { name: 'note', rows: 2 }, c ? c.note || '' : '')), msg,
   el('div', { class: 'buttons' }, el('button', { class: 'primary', type: 'submit' }, 'Αποθήκευση')));
   const d = dialog(c ? fullName(c) : 'Νέος πελάτης', form);
@@ -1183,7 +1189,8 @@ async function setupPage(params, live) {
   const offFrom = el('input', { type: 'date', value: today() });
   const offTo = el('input', { type: 'date', value: today() });
   const offWhy = el('input', { placeholder: 'π.χ. άδεια, αργία' });
-  const sets = S.settings.map((s) => [s.name, el('input', { value: s.value || '', class: 'w9', 'aria-label': s.name })]);
+  const sets = S.settings.filter((s) => !REMIND_KEYS.includes(s.name))
+    .map((s) => [s.name, el('input', { value: s.value || '', class: 'w9', 'aria-label': s.name })]);
   const SETTING = { SLOT_MIN: 'Βήμα του ημερολογίου (λεπτά)', MAX_FILE_MB: 'Μέγιστο αρχείο (MB)', UPLOAD_HOURS: 'Ημιτελή ανεβάσματα: σβήνονται μετά από (ώρες)' };
   show(el('h1', {}, 'Ρυθμίσεις'),
     el('h2', {}, 'Ιατροί, αίθουσες, μηχανήματα και οι ώρες τους'),
@@ -1201,7 +1208,69 @@ async function setupPage(params, live) {
       el('td', {}, el('button', { type: 'button', class: 'danger', onclick: save(`off/${o.id}/drop`, () => ({}), 'Αφαιρέθηκε') }, 'Αφαίρεση'))))),
     el('h2', {}, 'Γενικά'),
     el('div', { class: 'panel row' }, sets.map(([n, i]) => el('label', {}, SETTING[n] || n, i)),
-      el('button', { type: 'button', class: 'primary', onclick: save('settings', () => Object.fromEntries(sets.map(([n, i]) => [n, i.value]))) }, 'Αποθήκευση')));
+      el('button', { type: 'button', class: 'primary', onclick: save('settings', () => Object.fromEntries(sets.map(([n, i]) => [n, i.value]))) }, 'Αποθήκευση')),
+    await remindPart(S.settings, save));
+}
+
+// -- the reminders: the day before, by SMS (a phone of the practice: SMS Gateway for Android) and email -------
+
+const REMIND_KEYS = ['REMIND_ON', 'REMIND_HOUR', 'REMIND_CLINIC', 'REMIND_PHONE', 'REMIND_TEXT', 'SMS_URL', 'SMS_USER',
+  'SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURITY', 'SMTP_USER', 'SMTP_FROM'];
+async function remindPart(settings, save) {
+  const st = await api('reminders');
+  const v = Object.fromEntries(settings.map((s) => [s.name, s.value || '']));
+  const inp = (name, label, attrs) => [name, el('label', {}, label, el('input', Object.assign({ name, value: v[name] || '', class: 'w14' }, attrs || {})))];
+  const on = el('input', { type: 'checkbox', name: 'REMIND_ON', checked: v.REMIND_ON === 'Y' });
+  const sec = el('select', { name: 'SMTP_SECURITY' }, ['STARTTLS', 'SSL', 'NONE'].map((x) => el('option', { value: x }, x)));
+  sec.value = v.SMTP_SECURITY || 'STARTTLS';
+  const text = el('textarea', { name: 'REMIND_TEXT', rows: 2, placeholder: '{clinic}: υπενθύμιση του ραντεβού σας {day} {date} στις {time} ({service}, {resource}). Για αλλαγή ή ακύρωση: {phone}' }, v.REMIND_TEXT || '');
+  const fields = [inp('REMIND_HOUR', 'Από ποια ώρα της προηγούμενης μέρας', { type: 'number', min: 0, max: 23, class: 'w6' }),
+    inp('REMIND_CLINIC', 'Όνομα του ιατρείου'), inp('REMIND_PHONE', 'Τηλέφωνο για αλλαγές', { type: 'tel' }),
+    inp('SMS_URL', 'SMS: το κινητό (http://…:8080)', { placeholder: 'http://192.168.178.50:8080' }), inp('SMS_USER', 'SMS: χρήστης'),
+    inp('SMTP_HOST', 'Email: server (SMTP)', { placeholder: 'smtp.gmail.com' }), inp('SMTP_PORT', 'Θύρα', { type: 'number', class: 'w6' }),
+    inp('SMTP_USER', 'Email: χρήστης'), inp('SMTP_FROM', 'Email: αποστολέας', { type: 'email' })];
+  const body = () => Object.assign({ REMIND_ON: on.checked ? 'Y' : 'N', SMTP_SECURITY: sec.value, REMIND_TEXT: text.value },
+    Object.fromEntries(fields.map(([n, l]) => [n, l.querySelector('input').value])));
+  const ch = el('select', {}, el('option', { value: 'SMS' }, 'SMS'), el('option', { value: 'EMAIL' }, 'Email'));
+  const to = el('input', { class: 'w14', placeholder: 'κινητό ή email', 'aria-label': 'Σε' });
+  const pw = (ok) => (ok ? 'ναι' : 'όχι (το Secret rv-remind)');
+  return el('section', { class: 'reminders' },
+    el('h2', {}, 'Υπενθυμίσεις ραντεβού'),
+    el('p', { class: 'muted' }, 'Την προηγούμενη μέρα, μόνο σε όσους πελάτες συμφώνησαν (η καρτέλα τους). SMS από ένα κινητό Android του ιατρείου ',
+      'με την εφαρμογή «SMS Gateway for Android» (Local server)· email από έναν λογαριασμό email. Οι κωδικοί δεν γράφονται εδώ: ',
+      `κωδικός SMS ${pw(st.sms_password)}, κωδικός email ${pw(st.smtp_password)}.`),
+    el('div', { class: 'panel stack' },
+      el('label', { class: 'row' }, el('span', {}, on, ' Στέλνονται υπενθυμίσεις')),
+      el('div', { class: 'grid2' }, fields.map(([, l]) => l), el('label', {}, 'Ασφάλεια email', sec)),
+      el('label', {}, 'Το κείμενο (κενό: το βασικό· {name} {day} {date} {time} {service} {resource} {clinic} {phone})', text),
+      el('div', { class: 'buttons' }, el('button', { type: 'button', class: 'primary', onclick: save('settings', body) }, 'Αποθήκευση'),
+        el('button', { type: 'button', onclick: async () => {
+          try { const r = await api('reminders/run', {}); toast(`Στάλθηκαν ${r.sent}, απέτυχαν ${r.failed}`, r.failed > 0); } catch (e) { fail(e); }
+        } }, 'Αποστολή τώρα'))),
+    el('div', { class: 'panel row' }, el('label', {}, 'Δοκιμή', ch), to, el('button', { type: 'button', onclick: async () => {
+      try { await api('reminders/test', { channel: ch.value, to: to.value }); toast('Στάλθηκε'); } catch (e) { fail(e); }
+    } }, 'Δοκιμαστικό μήνυμα')));
+}
+
+const RSTATE = { P: 'Στέλνεται', S: 'Στάλθηκε', F: 'Απέτυχε' };
+const hmOf = (iso) => (String(iso).includes('T') ? hm(iso) : '00:00');
+async function remindersPage(params, live) {
+  const from = params.get('from') || addDays(today(), -7);
+  const to = params.get('to') || today();
+  const r = await api(`reminders?from=${from}&to=${to}`);
+  if (!live()) return;
+  const f = el('input', { type: 'date', value: from });
+  const t = el('input', { type: 'date', value: to });
+  show(el('h1', {}, 'Υπενθυμίσεις'),
+    el('p', { class: 'muted' }, r.on ? `Στέλνονται: ${[r.sms ? 'SMS' : null, r.email ? 'email' : null].filter(Boolean).join(', ') || 'κανένας τρόπος ακόμα (Ρυθμίσεις)'}.`
+      : 'Δεν στέλνονται (Ρυθμίσεις → Υπενθυμίσεις).'),
+    el('form', { class: 'panel row', onsubmit: (ev) => { ev.preventDefault(); location.hash = `#/reminders?from=${f.value}&to=${t.value}`; } },
+      el('label', {}, 'Από', f), el('label', {}, 'Έως', t), el('button', { type: 'submit' }, 'Εμφάνιση')),
+    table([['Πότε'], ['Πελάτης'], ['Ραντεβού'], ['Τρόπος'], ['Σε', 'hide-phone'], ['Κατάσταση']], r.rows.map((x) => el('tr', { class: x.status === 'F' ? 'x' : null },
+      el('td', {}, day(x.taken_at), ' ', hmOf(x.taken_at)), el('td', {}, el('a', { href: '#/client/' + x.client_id }, `${x.last_name} ${x.first_name}`)),
+      el('td', {}, day(x.starts_at), ' ', hmOf(x.starts_at), ' · ', x.resource_name), el('td', {}, x.channel === 'SMS' ? 'SMS' : 'email'),
+      el('td', { class: 'hide-phone' }, x.sent_to), el('td', {}, RSTATE[x.status] || x.status, x.tries > 1 ? ` (${x.tries}η φορά)` : '',
+        x.error ? el('div', { class: 'neg small' }, x.error) : null)))));
 }
 
 // -- the users (an admin): who of the bank's users may come here, with which role ---------------------------
@@ -1235,6 +1304,7 @@ const PAGES = {
   client: (p, live, id) => clientPage(p, live, id),
   compare: (p, live, id) => comparePage(p, live, id),
   setup: setupPage,
+  reminders: (p, live) => (may('DESK') ? remindersPage(p, live) : (location.hash = '#/diary')),
   users: usersPage,
 };
 

@@ -118,6 +118,16 @@ const errors = [];
   ok((await page.textContent('main')).includes('Ήρθε'), 'the card: its appointment');
   ok(!(await page.textContent('main')).includes('Αρχεία ('), 'DESK: no files');
   await noStray(page, 'the card');
+  // the reminders: the client agrees (its dialog), the list of what was sent
+  await page.goto(`${BASE}/web/index.html#/clients`);
+  await page.click('text=Νέος πελάτης');
+  await page.waitForSelector('dialog[open] input[name="remind_box"]');
+  ok((await page.textContent('dialog[open]')).includes('υπενθύμιση'), 'a client: agrees to the reminders');
+  await page.keyboard.press('Escape');
+  await page.goto(`${BASE}/web/index.html#/reminders`);
+  await page.waitForFunction(() => document.querySelector('main h1')?.textContent === 'Υπενθυμίσεις');
+  ok(!!(await page.$('main table')) && (await page.textContent('main')).includes('Δεν στέλνονται'), 'the reminders: the list');
+  await noStray(page, 'the reminders');
 
   // DOCTOR: two files at once (an X-ray, a PDF) attached to the card; the gallery with the preview; a file opened,
   // the next one with the arrow; a comment on the exam
@@ -230,6 +240,9 @@ const errors = [];
   ok((await adm.$$('main input[aria-label="Δευτέρα"]')).length >= 1, 'the setup: the hours of each day');
   ok(await adm.evaluate((n) => [...document.querySelectorAll('main input[aria-label="Δευτέρα"]')].some((i) => i.value === '09:00-14:00'), RES_NAME),
     'the setup: 09:00-14:00 on Monday');
+  await adm.waitForSelector('section.reminders input[name="REMIND_HOUR"]');
+  ok(!(await adm.$('main .panel.row input[aria-label="REMIND_ON"]')), 'the setup: the reminders apart from the general');
+  ok((await adm.textContent('section.reminders')).includes('SMS Gateway for Android'), 'the setup: the reminders');
   await noStray(adm, 'the setup');
   await shot(adm, 'setup');
   await adm.goto(`${BASE}/web/index.html#/users`);
