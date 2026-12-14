@@ -17,6 +17,8 @@ import java.util.concurrent.Executors;
  *   RV_WALLET        the folder of the wallet (RV_TNS_ADMIN/forms_wallet)
  *   RV_DB_USER, RV_DB_PASSWORD   without a wallet (a test database): user and password
  *   RV_BANK_URL      bk-api, that checks the passwords of the users (e.g. http://127.0.0.1:8081)
+ *   RV_REMIND_MINUTES   how often the reminders of the appointments are sent (5; 0: never by itself)
+ *   RV_SMS_PASSWORD, RV_SMTP_PASSWORD   of the SMS gateway (the phone) and of the email (the Secret rv-remind)
  * </pre>
  */
 public final class Main {
@@ -29,11 +31,13 @@ public final class Main {
         int port = Integer.parseInt(env("RV_API_PORT", "8096"));
         Db db = Db.fromEnvironment();
         HttpServer server = HttpServer.create(new InetSocketAddress(bind, port), 64);
-        new Api(db, new Bank(env("RV_BANK_URL", ""))).register(server);
+        Remind remind = new Remind(db, System.getenv("RV_SMS_PASSWORD"), System.getenv("RV_SMTP_PASSWORD"));
+        new Api(db, new Bank(env("RV_BANK_URL", "")), remind).register(server);
         Web.register(server);
         // more threads than ee-api: an upload or a video holds one while it lasts
         server.setExecutor(Executors.newFixedThreadPool(24));
         server.start();
+        remind.start(Integer.parseInt(env("RV_REMIND_MINUTES", "5")));
         System.out.println("== rv-api: http://" + bind + ":" + port + "/");
     }
 

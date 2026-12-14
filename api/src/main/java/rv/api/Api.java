@@ -82,10 +82,12 @@ final class Api {
     private static final Pattern RANGE = Pattern.compile("bytes=(\\d*)-(\\d*)");
     private final Db db;
     private final Bank bank;
+    private final Remind remind;
 
-    Api(Db db, Bank bank) {
+    Api(Db db, Bank bank, Remind remind) {
         this.db = db;
         this.bank = bank;
+        this.remind = remind;
     }
 
     record User(String username, String role, String tokenHash) {
@@ -243,7 +245,7 @@ final class Api {
     private static final String AGENDA = """
             select id, starts_at, ends_at, status, note, cancel_reason, client_id, last_name, first_name, phone, amka,
                    resource_id, resource_name, resource_color, service_id, service_name, service_color, minutes, files,
-                   price, payment_id, paid, paid_method, created_by, changed_by
+                   price, payment_id, paid, paid_method, reminded, created_by, changed_by
             from rv_agenda
             """;
 
@@ -301,6 +303,21 @@ final class Api {
                         order by id""", from, to, from, to));
                 return out;
             }
+            case "reminders" -> {
+                need(u, "DESK");
+                LocalDate from = Http.date(q, "from", LocalDate.now().minusDays(7));
+                LocalDate to = Http.date(q, "to", LocalDate.now());
+                if (to.isBefore(from) || to.isAfter(from.plusDays(62))) {
+                    throw new Http.Fail(400, "bad_range", "έως 62 ημέρες");
+                }
+                Map<String, Object> out = new LinkedHashMap<>(remind.state(c));
+                out.put("rows", Db.rows(c, """
+                        select id, appt_id, channel, sent_to, starts_at, status, tries, taken_at, sent_at, error,
+                               client_id, last_name, first_name, appt_status, resource_name
+                        from rv_reminders where taken_at >= ? and taken_at < ? + 1
+                        order by taken_at desc, id desc fetch first 500 rows only""", from, to));
+                return out;
+            }
             case "slots" -> {
                 need(u, "DESK");
                 return Db.rows(c, "select starts_at, ends_at from table(rv_core.free_slots(?, ?, ?)) order by 1",
@@ -345,8 +362,8 @@ final class Api {
     /** the card of a client: its appointments; its files for a doctor; who looked at it for an admin */
     private Object card(Connection c, User u, long id) throws SQLException {
         List<Map<String, Object>> cl = Db.rows(c, """
-                select id, last_name, first_name, phone, email, birth_date, amka, note, active, created_at, created_by,
-                       changed_at, changed_by
+                select id, last_name, first_name, phone, email, birth_date, amka, note, active, remind, created_at,
+                       created_by, changed_at, changed_by
                 from rv_client where id = ?""", id);
         if (cl.isEmpty()) {
             throw new Http.Fail(404, "not_found", "Δεν υπάρχει πελάτης " + id);
@@ -419,6 +436,7 @@ final class Api {
                     long id = callId(c, "rv_core.add_client(?, ?, ?, ?, ?, ?, ?)", Http.text(in, "last_name", false),
                             Http.text(in, "first_name", false), Http.text(in, "phone", false), Http.text(in, "email", false),
                             day(in, "birth_date"), Http.text(in, "amka", false), Http.text(in, "note", false));
+                    remindOf(c, id, in);
                     return card(c, u, id);
                 }
                 long id = Http.id(p[1]);
@@ -426,6 +444,7 @@ final class Api {
                     Db.exec(c, "begin rv_core.set_client(?, ?, ?, ?, ?, ?, ?, ?); end;", id, Http.text(in, "last_name", false),
                             Http.text(in, "first_name", false), Http.text(in, "phone", false), Http.text(in, "email", false),
                             day(in, "birth_date"), Http.text(in, "amka", false), Http.text(in, "note", false));
+                    remindOf(c, id, in);
                     return card(c, u, id);
                 }
                 if (p.length == 3 && "active".equals(p[2])) {
@@ -527,6 +546,23 @@ final class Api {
                     return comments(c, ((Number) f.get(0).get("file_id")).longValue());
                 }
             }
+            case "reminders" -> {
+                need(u, "ADMIN");
+                if (p.length == 2 && "run".equals(p[1])) {
+                    return remind.run();
+                }
+                if (p.length == 2 && "test".equals(p[1])) {
+                    try {
+                        remind.test(c, Http.text(in, "channel", true), Http.text(in, "to", true));
+                    } catch (IOException e) {
+                        throw new Http.Fail(502, "not_sent", "Δεν στάλθηκε: " + e.getMessage());
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new Http.Fail(502, "not_sent", "Δεν στάλθηκε");
+                    }
+                    return Map.of("ok", true);
+                }
+            }
             case "off", "services", "settings", "users" -> {
                 return admin(c, u, p, in);
             }
@@ -614,6 +650,14 @@ final class Api {
         return Db.rows(c, """
                 select id, file_id, body, created_at, created_by from rv_comment
                 where file_id = ? and dropped_at is null order by created_at, id""", fileId);
+    }
+
+    // the client agreed to the reminders (remind: Y) or not (N); not given: as it was
+    private static void remindOf(Connection c, long id, Map<String, Object> in) throws SQLException {
+        String r = Http.text(in, "remind", false);
+        if (r != null) {
+            Db.exec(c, "begin rv_core.set_client_remind(?, ?); end;", id, r);
+        }
     }
 
     private static Object appt(Connection c, long id) throws SQLException {

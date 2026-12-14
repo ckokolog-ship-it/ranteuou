@@ -53,3 +53,19 @@ def test_ship_and_deploy_agree():
 def test_the_image():
     t = open(os.path.join(K3S, '..', 'api', 'Dockerfile'), encoding='utf-8').read()
     assert 'COPY target/rv-api.jar' in t and 'USER rv' in t and '"ok\\":true' in t
+
+
+def test_the_reminders():
+    """the passwords of the reminders: the Secret rv-remind (optional: without it rv-api starts), asked with
+    --remind (read -s), to kubectl on stdin; the timer only in the lab (appdr: 0)"""
+    yaml = pytest.importorskip('yaml')
+    c = [d for d in yaml.safe_load_all(read('rv-api.yaml')) if d and d['kind'] == 'Deployment'][0]
+    env = {e['name']: e for e in c['spec']['template']['spec']['containers'][0]['env']}
+    assert env['RV_SMS_PASSWORD']['valueFrom']['secretKeyRef'] == {'name': 'rv-remind', 'key': 'sms', 'optional': True}
+    assert env['RV_SMTP_PASSWORD']['valueFrom']['secretKeyRef'] == {'name': 'rv-remind', 'key': 'smtp', 'optional': True}
+    assert env['RV_REMIND_MINUTES']['value'] == '@REMIND_MINUTES@'
+    d = read('deploy.sh')
+    part = d[d.index('if [ "${2:-}" = --remind ]'):d.index('"s#@TAG@#$TAG#g"')]
+    assert part.count('read -rsp') == 2 and '| $K apply -f -' in part and 'unset P1 P2' in part
+    assert '--from-literal' not in d and '[ "$(hostname -s)" = appdr ] && REMIND_MINUTES=0' in d
+    assert '"s#@REMIND_MINUTES@#$REMIND_MINUTES#g"' in d

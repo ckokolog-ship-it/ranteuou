@@ -13,6 +13,9 @@
 --   who looked        seen (RV_ACCESS: every card and file a user saw, got or added)
 --   payments          pay (an appointment arrived or done: once, its price unless said, CASH or CARD), cancel_payment
 --                     (its reason); an appointment paid changes only from arrived to done
+--   reminders         set_client_remind (the client agreed: Y), remind_take (one rv-api takes a reminder to send:
+--                     the other replica gets null), remind_done (sent, or its error); what is due: the view
+--                     RV_REMIND_DUE (RV_REPORT.sql)
 
 -- a free time of a resource (free_slots)
 create type if not exists rv_slot as object (starts_at date, ends_at date);
@@ -39,6 +42,8 @@ create or replace package rv_core as
   procedure set_client(p_id number, p_last_name varchar2, p_first_name varchar2, p_phone varchar2,
                        p_email varchar2, p_birth_date date, p_amka varchar2, p_note varchar2);
   procedure set_client_active(p_id number, p_active varchar2);
+  -- the client agreed to the reminders of the appointments (Y) or not (N) (RV-176: Y or N; RV-107: no client)
+  procedure set_client_remind(p_id number, p_remind varchar2);
 
   -- p_id null: a new one; its id
   function set_resource(p_id number, p_name varchar2, p_kind varchar2 default 'D', p_username varchar2 default null,
@@ -65,6 +70,12 @@ create or replace package rv_core as
   -- without a price; RV-173: CASH or CARD); its id. Cancelled (RV-174: none, or cancelled already; its reason)
   function pay(p_appt_id number, p_amount number default null, p_method varchar2 default 'CASH') return number;
   procedure cancel_payment(p_id number, p_reason varchar2);
+
+  -- a reminder of an appointment by SMS or EMAIL to p_to, taken to be sent now: its id; null when another took it, or
+  -- it was sent for this time already, or tried 3 times (RV-177: SMS or EMAIL; RV-127: no such appointment). The
+  -- caller commits, sends, then remind_done (p_ok Y: sent; N: failed, its error) and commits
+  function remind_take(p_appt_id number, p_channel varchar2, p_to varchar2) return number;
+  procedure remind_done(p_id number, p_ok varchar2, p_error varchar2 default null);
 
   -- the free times of a resource in a day for a service (every SLOT_MIN minutes, 15); today: from now on
   function free_slots(p_resource_id number, p_day date, p_service_id number) return rv_slots pipelined;
@@ -119,6 +130,24 @@ create or replace package body rv_core as
     if upper(p_name) in ('SLOT_MIN', 'MAX_FILE_MB', 'UPLOAD_HOURS')
        and (p_value is null or not regexp_like(p_value, '^[1-9][0-9]{0,4}$')) then
       fail(90, upper(p_name) || ': ένας θετικός ακέραιος');
+    end if;
+    -- the reminders (RV-191)
+    if upper(p_name) = 'REMIND_ON' and nvl(p_value, '-') not in ('Y', 'N') then
+      fail(91, 'REMIND_ON: Y ή N');
+    elsif upper(p_name) = 'REMIND_HOUR' and not regexp_like(nvl(p_value, '-'), '^([0-9]|1[0-9]|2[0-3])$') then
+      fail(91, 'REMIND_HOUR: ώρα 0-23');
+    elsif upper(p_name) = 'SMTP_PORT' and not regexp_like(nvl(p_value, '-'), '^[1-9][0-9]{0,4}$') then
+      fail(91, 'SMTP_PORT: μια θύρα (25, 465, 587)');
+    elsif upper(p_name) = 'SMTP_SECURITY' and nvl(p_value, '-') not in ('STARTTLS', 'SSL', 'NONE') then
+      fail(91, 'SMTP_SECURITY: STARTTLS, SSL ή NONE');
+    elsif upper(p_name) = 'SMS_URL' and p_value is not null and not regexp_like(p_value, '^https?://[^[:space:]]+$') then
+      fail(91, 'SMS_URL: http://<η διεύθυνση του κινητού>:8080');
+    elsif upper(p_name) in ('SMTP_FROM') and p_value is not null
+          and not regexp_like(p_value, '^[^@[:space:]<>]+@[^@[:space:]<>]+\.[^@[:space:]<>]+$') then
+      fail(91, 'SMTP_FROM: ένα email');
+    elsif upper(p_name) in ('REMIND_CLINIC', 'REMIND_PHONE', 'SMS_USER', 'SMTP_HOST', 'SMTP_USER')
+          and regexp_like(p_value, '[' || chr(10) || chr(13) || ']') then
+      fail(91, upper(p_name) || ': μία γραμμή');
     end if;
     merge into rv_setting s using (select upper(p_name) name from dual) x on (s.name = x.name)
     when matched then update set s.value = p_value
@@ -194,6 +223,17 @@ create or replace package body rv_core as
     end if;
   exception
     when dup_val_on_index then fail(3, 'υπάρχει ήδη πελάτης με ΑΜΚΑ ' || p_amka);
+  end;
+
+  procedure set_client_remind(p_id number, p_remind varchar2) is
+  begin
+    if nvl(p_remind, '-') not in ('Y', 'N') then
+      fail(76, 'οι υπενθυμίσεις: Y ή N');
+    end if;
+    update rv_client set remind = p_remind, changed_at = sysdate, changed_by = who where id = p_id;
+    if sql%rowcount = 0 then
+      fail(7, 'δεν υπάρχει πελάτης ' || p_id);
+    end if;
   end;
 
   procedure set_client_active(p_id number, p_active varchar2) is
@@ -730,6 +770,47 @@ create or replace package body rv_core as
       fail(74, 'η ακύρωση μιας είσπραξης θέλει αιτία');
     end if;
     update rv_payment set cancelled_at = sysdate, cancelled_by = who, cancel_reason = substr(trim(p_reason), 1, 200)
+     where id = p_id;
+  end;
+
+  function remind_take(p_appt_id number, p_channel varchar2, p_to varchar2) return number is
+    t  date;
+    v  number;
+  begin
+    if nvl(p_channel, '-') not in ('SMS', 'EMAIL') or trim(p_to) is null then
+      fail(77, 'η υπενθύμιση: SMS ή EMAIL, και πού');
+    end if;
+    begin
+      select starts_at into t from rv_appt where id = p_appt_id;
+    exception
+      when no_data_found then fail(27, 'δεν υπάρχει ραντεβού ' || p_appt_id);
+    end;
+    begin
+      insert into rv_remind (appt_id, channel, sent_to, starts_at) values (p_appt_id, p_channel, substr(trim(p_to), 1, 120), t)
+      returning id into v;
+      return v;
+    exception
+      when dup_val_on_index then null;          -- (one already: of another time, failed, or taken by the other)
+    end;
+    -- again: the appointment moved since (a new time: from the start), or failed / left half-way (being sent for
+    -- 30 minutes: its rv-api gone) and not 3 times yet. Its row locked: the other replica, after it, finds it taken
+    update rv_remind
+       set tries = case when starts_at = t then tries + 1 else 1 end, starts_at = t, status = 'P',
+           sent_to = substr(trim(p_to), 1, 120), taken_at = sysdate, sent_at = null, error = null
+     where appt_id = p_appt_id and channel = p_channel
+       and (starts_at <> t
+            or tries < 3 and (status = 'F' and taken_at < sysdate - 10 / 1440
+                              or status = 'P' and taken_at < sysdate - 30 / 1440))
+    returning id into v;
+    return v;                                   -- (no row: null)
+  end;
+
+  procedure remind_done(p_id number, p_ok varchar2, p_error varchar2 default null) is
+  begin
+    update rv_remind
+       set status = case when p_ok = 'Y' then 'S' else 'F' end,
+           sent_at = case when p_ok = 'Y' then sysdate end,
+           error = case when p_ok = 'Y' then null else substr(nvl(p_error, '?'), 1, 400) end
      where id = p_id;
   end;
 end rv_core;

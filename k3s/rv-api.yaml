@@ -8,7 +8,7 @@
 #                            any piece (they are in the database)
 #   Service rv-api           outside: the port 8700 of every node (ServiceLB of k3s): http://192.168.178.211:8700/
 #   PodDisruptionBudget      a node drained: one replica up all the time
-# @TAG@ and @DB_URL@: k3s/deploy.sh.
+# @TAG@, @DB_URL@ and @REMIND_MINUTES@: k3s/deploy.sh.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -62,6 +62,22 @@ spec:
             # the bank, that checks the passwords of the users (bk-api, in the same cluster)
             - name: RV_BANK_URL
               value: "http://bk-api.bank.svc.cluster.local"
+            # the reminders of the appointments: how often (deploy.sh: 5 in the lab, 0 on appdr); the passwords of the
+            # SMS gateway (the phone) and of the email from the Secret rv-remind (deploy.sh --remind), if it is there
+            - name: RV_REMIND_MINUTES
+              value: "@REMIND_MINUTES@"
+            - name: RV_SMS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: rv-remind
+                  key: sms
+                  optional: true
+            - name: RV_SMTP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: rv-remind
+                  key: smtp
+                  optional: true
           ports:
             - containerPort: 8096
           resources:
